@@ -7,6 +7,13 @@ Rows: Canada NTEMS 2019, China Cheng 2020, Finland Luke 2021,
       Sweden SLU 2025 (spruce-only by default; pine or species-selectable).
 Columns: Reference | Our 2020 | Difference (Our - Reference) | Density.
 
+Canada: treat NTEMS code 151 (>150 years) as 150, exclude non-forest
+code 255 and other invalid codes, and cap Our valid ages at 150 years.
+Use 0-150 axes, bins and identity line for Canada. The remaining panels
+use 0-300 axes. All countries retain the original 1-year minimum age.
+Compute agreement on all paired preview pixels before scatter sampling.
+Both input rasters and cached raw ages retain their original values.
+
 Outputs: 01_Four_Local_Age_Maps_Comparison.png/.tif
          01_Four_Local_Age_Maps_Comparison_metrics.csv
          01_Four_Local_Age_Maps_Comparison_diagnostics.csv
@@ -37,7 +44,6 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Tuple
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -52,6 +58,12 @@ OUT_DEFAULT = LOCAL_DEFAULT / "compare_four_maps"
 SAMPLES_DEFAULT = 5000000
 GRID_DEFAULT = 6000
 AGE_MAX = 300.0
+CANADA_AGE_MAX = 150.0
+CANADA_OLD_CLASS = 151.0
+CANADA_NODATA = 255.0
+CANADA_AXIS_STEP = 50
+DEFAULT_AXIS_STEP = 100
+HEXBIN_GRIDSIZE = 20
 
 
 @dataclass(frozen=True)
@@ -307,6 +319,42 @@ def valid_age(x):
     return np.isfinite(x) & (x >= 1) & (x <= AGE_MAX)
 
 
+def prepare_comparison(rec):
+    """Apply one comparison policy to maps, metrics, samples and diagnostics."""
+    raw_ref, raw_our = rec["ref"], rec["our"]
+    if raw_ref.shape != raw_our.shape:
+        raise ValueError(f"Different raster shapes for {rec['code']}")
+
+    if rec["code"] == "Canada":
+        # Validate source codes before capping so NoData cannot become age 150.
+        rv = (np.isfinite(raw_ref) & (raw_ref != CANADA_NODATA)
+              & (((raw_ref >= 1) & (raw_ref <= CANADA_AGE_MAX))
+                 | (raw_ref == CANADA_OLD_CLASS)))
+        ov = valid_age(raw_our)
+        mask = rv & ov
+        ref = np.where(rv, raw_ref, np.nan).astype(np.float32, copy=False)
+        our = np.where(ov, raw_our, np.nan).astype(np.float32, copy=False)
+        n_old = np.count_nonzero(mask & (raw_ref == CANADA_OLD_CLASS))
+        n_capped = np.count_nonzero(mask & (raw_our > CANADA_AGE_MAX))
+        np.minimum(ref, CANADA_AGE_MAX, out=ref)
+        np.minimum(our, CANADA_AGE_MAX, out=our)
+        axis_max, axis_step = CANADA_AGE_MAX, CANADA_AXIS_STEP
+        say(f"[CANADA] Paired NTEMS old class recoded: {n_old:,}. "
+            f"Our paired ages capped: {n_capped:,}. Upper age: {axis_max:g}.")
+    else:
+        ref, our = raw_ref, raw_our
+        mask = valid_age(ref) & valid_age(our)
+        axis_max, axis_step = AGE_MAX, DEFAULT_AXIS_STEP
+
+    # Source diagnostics use the valid comparison ages of each map separately.
+    diagnostic = make_diagnostics(rec, ref, our)
+    ref_map = np.where(mask, ref, np.nan)
+    our_map = np.where(mask, our, np.nan)
+    if mask.any() and (np.nanmax(ref_map) > axis_max or np.nanmax(our_map) > axis_max):
+        raise ValueError(f"Ages exceed comparison limits for {rec['code']}")
+    return ref_map, our_map, mask, axis_max, axis_step, diagnostic
+
+
 def get_cached_arrays(path, id_expected=None):
     with np.load(path, allow_pickle=False) as z:
         metadata = json.loads(str(z["metadata"].item()))
@@ -408,7 +456,7 @@ def compute_metrics(x, y):
     good = valid_age(x) & valid_age(y)
     xv, yv = x[good].astype(np.float64), y[good].astype(np.float64)
     n = len(xv)
-    if n < 2:
+    if n == 0:
         return dict(n=n, r=np.nan, r2=np.nan, rmse=np.nan,
                     mae=np.nan, bias=np.nan)
     err = yv - xv
@@ -422,8 +470,9 @@ def compute_metrics(x, y):
                 bias=float(np.mean(err)))
 
 
-def make_diagnostics(rec):
-    ref, our, grid = rec["ref"], rec["our"], rec["grid"]
+def make_diagnostics(rec, ref, our):
+    grid = rec["grid"]
+    raw_ref = rec["ref"]
     rv = valid_age(ref)
     ov = valid_age(our)
     pair = rv & ov
@@ -440,8 +489,8 @@ def make_diagnostics(rec):
                 our_age300=int(np.count_nonzero(fo == 300)),
                 ref_age300_pct=round(100 * np.mean(fr == 300), 3) if len(fr) else 0.0,
                 our_age300_pct=round(100 * np.mean(fo == 300), 3) if len(fo) else 0.0,
-                ref_aged_above300=int(np.count_nonzero(np.isfinite(ref) & (ref > 300))),
-                ref_aged_zero=int(np.count_nonzero(np.isfinite(ref) & (ref == 0))),
+                ref_aged_above300=int(np.count_nonzero(np.isfinite(raw_ref) & (raw_ref > 300))),
+                ref_aged_zero=int(np.count_nonzero(np.isfinite(raw_ref) & (raw_ref == 0))),
                 ref_age_p95=float(np.percentile(fr, 95)) if len(fr) else np.nan,
                 our_age_p95=float(np.percentile(fo, 95)) if len(fo) else np.nan)
     # Find potential vertical gaps in the paired mask, INCLUDING near 5-degree seams.
@@ -450,7 +499,7 @@ def make_diagnostics(rec):
     for longitude in np.arange(math.ceil(grid.west / 5) * 5,
                                grid.east + 1e-9, 5):
         c = round((longitude - grid.west) * grid.width / (grid.east - grid.west))
-        if 2 <= c < grid.width - 2:
+        if 4 <= c < grid.width - 4:
             middle = np.mean(frac_col[c-1:c+2])
             adjacent = .5 * (np.mean(frac_col[max(0, c-8):c-3]) +
                             np.mean(frac_col[c+4:min(grid.width, c+9)]))
@@ -654,15 +703,16 @@ def add_map(ax, arr, grid, view, cmap, norm, show_coords):
         spine.set_linewidth(0.65)
 
 
-def add_density(ax, x, y, cmap, last_row):
+def add_density(ax, x, y, cmap, last_row, axis_max, axis_step):
     """One hexagon represents a bin of paired preview ages."""
     from matplotlib.patheffects import withStroke
 
     ax.set_facecolor("white")
     ax.set_axisbelow(True)
     ax.grid(which="major", color="#E1E9ED", linewidth=0.60)
-    ticks = [0, 100, 200, 300]
-    ax.set(xticks=ticks, yticks=ticks, xlim=(0, 300), ylim=(0, 300))
+    ticks = np.arange(0, axis_max + 0.5 * axis_step, axis_step)
+    limits = (0, axis_max)
+    ax.set(xticks=ticks, yticks=ticks, xlim=limits, ylim=limits)
     ax.set_aspect("equal", adjustable="box")
     ax.minorticks_off()
     ax.tick_params(direction="out", labelsize=fs(13.8), width=0.75, length=3.0,
@@ -675,17 +725,21 @@ def add_density(ax, x, y, cmap, last_row):
 
     hb = None
     if len(x):
-        hb = ax.hexbin(x, y, gridsize=20, extent=(0, 300, 0, 300), mincnt=1,
+        if np.max(x) > axis_max or np.max(y) > axis_max:
+            raise ValueError("Scatter values exceed the comparison range")
+        hb = ax.hexbin(x, y, gridsize=HEXBIN_GRIDSIZE,
+                       extent=(0, axis_max, 0, axis_max), mincnt=1,
                        linewidths=0, antialiased=False, cmap=cmap,
                        rasterized=True, zorder=2)
-        ax.plot([0, 300], [0, 300], lw=1.05, color="#516B7D",
+        ax.plot(limits, limits, lw=1.05, color="#516B7D",
                 ls=(0, (5, 4)), zorder=3,
                 path_effects=[withStroke(linewidth=2.1, foreground=(1, 1, 1, 0.68))])
+    ax.set(xlim=limits, ylim=limits)
     return hb
 
 
 def density_summary(ax, metrics):
-    """Keep summary statistics above the data, including the 300-year bins."""
+    """Show statistics for all valid paired comparison pixels."""
     r = metrics["r"]
     bias = metrics["bias"]
     r_text = f"{r:.2f}" if np.isfinite(r) else "\u2014"
@@ -770,13 +824,12 @@ def draw(records, args):
     metric_rows, diagnostic_rows = [], []
     for i, rec in enumerate(records):
         grid = rec["grid"]
-        ref, our = rec["ref"], rec["our"]
-        mask = valid_age(ref) & valid_age(our)
-        ref_map = np.where(mask, ref, np.nan)
-        our_map = np.where(mask, our, np.nan)
+        ref_map, our_map, mask, axis_max, axis_step, diagnostic = prepare_comparison(rec)
         diff_map = our_map - ref_map
+        # Always recompute agreement, even on a --plot-only redraw.
         metrics = compute_metrics(ref_map, our_map)
-        diagnostic = make_diagnostics(rec)
+        if metrics["n"] != diagnostic["paired_valid"] or metrics["n"] != int(mask.sum()):
+            raise RuntimeError(f"Paired count mismatch for {rec['code']}")
         px, py = sample_pairs(ref_map, our_map, args.scatter_max, args.seed + i)
         y = top - ROW_HEIGHT - i * (ROW_HEIGHT + ROW_GAP)
         row_heading(fig, rec, i, lefts[0], y + ROW_HEIGHT + 13.0)
@@ -788,7 +841,7 @@ def draw(records, args):
         add_map(axes[0], ref_map, grid, view, age_cmap, age_norm, True)
         add_map(axes[1], our_map, grid, view, age_cmap, age_norm, False)
         add_map(axes[2], diff_map, grid, view, diff_cmap, diff_norm, False)
-        hb = add_density(axes[3], px, py, density_cmap, i == 3)
+        hb = add_density(axes[3], px, py, density_cmap, i == 3, axis_max, axis_step)
         density_summary(axes[3], metrics)
         if hb is not None:
             hexbins.append(hb)
@@ -803,12 +856,19 @@ def draw(records, args):
                                 scatter_display_points=len(px),
                                 sweden_mode=rec["meta"].get("sweden_mode")))
         diagnostic_rows.append(diagnostic)
-        say(f"[RESULT] {rec['code']}: paired={metrics['n']}, r={metrics['r']:.2f}, "
-            f"R2={metrics['r2']:.2f}, Bias={metrics['bias']:+.2f}; "
-            f"reference 300={diagnostic['ref_age300_pct']}%")
+        say(f"[RESULT] {rec['code']}: paired={metrics['n']:,}, r={metrics['r']:.4f}, "
+            f"R2={metrics['r2']:.4f}, RMSE={metrics['rmse']:.4f}, "
+            f"MAE={metrics['mae']:.4f}, Bias={metrics['bias']:+.4f}")
+        say(f"[SCATTER] {rec['code']}: range=0-{axis_max:g}, points={len(px):,}")
+        if metrics["n"]:
+            say(f"[AGE RANGE] {rec['code']}: "
+                f"Reference={np.nanmin(ref_map):.1f}-{np.nanmax(ref_map):.1f}, "
+                f"Our={np.nanmin(our_map):.1f}-{np.nanmax(our_map):.1f}")
+        del ref_map, our_map, diff_map, mask, px, py
 
     # The same count has the same color in every density panel.
-    peak = max((int(np.max(hb.get_array())) for hb in hexbins), default=1)
+    peak = max((int(np.max(hb.get_array())) for hb in hexbins
+                if hb.get_array().size), default=1)
     density_norm = LogNorm(vmin=1, vmax=max(2, peak))
     for hb in hexbins:
         hb.set_norm(density_norm)
