@@ -1,23 +1,5 @@
 #!/usr/bin/env python3
 # -*- coding: ascii -*-
-"""Four-panel XGBoost figure from regional training exports. No training.
-
-Dependencies: numpy, pandas, matplotlib, pillow.
-Examples:
-    python plot_xgb_regions_v2.py
-    python plot_xgb_regions_v2.py --input-dir /path/to/run/evaluation --top 12
-
-Panels a and b use all paired out-of-fold predictions. Each plot has equal
-weight. The color of a point gives the number of plots in its square age bin.
-Panels c and d use the same top predictors from the final regional models.
-Each model has equal weight. Gain shares include zero for unselected features.
-SD is the sample SD across models, not a confidence interval or a fold SD.
-A model with no split gain has no defined shares and contributes only to
-selection frequency. A missing row is never silently treated as a zero.
-
-Fixed-mode CV selects settings using the regional training pool before CV.
-It measures internal performance and is not an independent validation set.
-"""
 
 from __future__ import annotations
 
@@ -34,22 +16,32 @@ import matplotlib.pyplot as plt
 from matplotlib import colors, ticker
 from matplotlib.cm import ScalarMappable
 from matplotlib.lines import Line2D
+from matplotlib.patches import Rectangle
 from matplotlib.patheffects import withStroke
 
 ROOT = Path("/data/global_carbon_sink/tianbao_age_mapping2020/Ecoregions/XGB")
 DEFAULT_INPUT = ROOT / "all_xgb" / "evaluation"
-DEFAULT_OUT = ROOT / "redults_plot"
+DEFAULT_OUT = ROOT / "redults_plot" / "journal_final"
 STEM = "01_XGB_CV_and_variable_importance"
 METHODS = ("random", "kmeans")
 FEATURE_TABLE = "final_model_importance.csv"
 INK = "#000000"
-GRID = "#E1E7E9"
-TEAL = "#00796E"
-OCHRE = "#C0703D"
-TICK_SIZE = 13.6
-LABEL_SIZE = 15.5
-NOTE_SIZE = 13.5
-METRIC_SIZE = 14.8
+GRID = "#E8EBEB"
+# Sequential density palette: pale blue-green -> deep teal -> navy.
+DENSITY_COLORS = ["#EAF7F2", "#CBECE1", "#9DD8C7", "#63BFAE",
+                  "#2D8F8B", "#1D5F73", "#17324D"]
+# Coordinated, muted blue/green palette for the lower panels.
+BOX_FILL = "#DCE7F2"
+BOX_EDGE = "#4E7294"
+REGION_DOT = "#6E8DAA"
+MEAN_COLOR = "#254963"
+MEDIAN_COLOR = "#2E526F"
+BAR_COLOR = "#5C9486"
+BAR_TRACK = "#EDF2F0"
+TICK_SIZE = 8.0
+LABEL_SIZE = 8.5
+NOTE_SIZE = 8.0
+METRIC_SIZE = 7.8
 
 
 def arguments():
@@ -60,7 +52,15 @@ def arguments():
     p.add_argument("--top", type=int, default=10, help="Top features in both lower panels")
     p.add_argument("--bin-years", type=float, default=None,
                    help="Square density bin side, default from report metadata or 5 years")
-    p.add_argument("--dpi", type=int, default=450)
+    p.add_argument("--density-style", choices=["bins", "points"], default="bins",
+                   help="Plot true binned counts or individual density-colored observations")
+    p.add_argument("--age-axis", choices=["zero", "full"], default="zero",
+                   help="Start both age axes at zero, or show the full range. Metrics always use all OOF rows.")
+    p.add_argument("--gain-scale", choices=["sqrt", "linear"], default="sqrt",
+                   help="Explicitly labeled square-root or linear gain axis")
+    p.add_argument("--hide-region-points", action="store_true",
+                   help="Show only boxplots, outliers and means in panel c")
+    p.add_argument("--dpi", type=int, default=600)
     a = p.parse_args()
     if a.top < 1 or not 80 <= a.dpi <= 900:
         p.error("Use --top >= 1 and --dpi between 80 and 900")
@@ -241,83 +241,102 @@ def style_axes(ax):
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
     for side in ("bottom", "left"):
-        ax.spines[side].set_color("#637C89")
-        ax.spines[side].set_linewidth(0.85)
-    ax.tick_params(which="major", length=3.0, width=0.8, pad=4.0, direction="out",
-                   labelsize=TICK_SIZE, colors=INK)
+        ax.spines[side].set_color("#535A5C")
+        ax.spines[side].set_linewidth(0.55)
+    ax.tick_params(which="major", length=2.5, width=0.55, pad=2.7,
+                   direction="out", labelsize=TICK_SIZE, colors=INK)
 
 
 def panel_title(fig, x, y, letter, title):
     fw, fh = fig.get_size_inches() * 72
-    fig.text(x/fw, y/fh, letter, fontsize=21, weight="bold", color=INK,
+    fig.text(x/fw, y/fh, letter, fontsize=11, weight="bold", color=INK,
              ha="left", va="baseline")
-    fig.text((x+24)/fw, y/fh, title, fontsize=18, weight="normal", color=INK,
+    fig.text((x+13)/fw, y/fh, title, fontsize=9.0, color=INK,
              ha="left", va="baseline")
 
 
 def add_metrics(ax, metrics):
-    """Display full-sample OOF scores, rounded only for the figure."""
-    text = "\n".join([
+    # All four statistics are computed from the unmodified OOF predictions.
+    label = "\n".join([
         f"R\u00b2 = {fmt(metrics['R2'], 2)}",
         f"RMSE = {fmt(metrics['RMSE'], 2)}",
         f"MAE = {fmt(metrics['MAE'], 2)}",
         f"Bias = {fmt(metrics['Bias'], 2)}",
     ])
-    ax.text(0.038, 0.965, text, transform=ax.transAxes, ha="left", va="top",
-            fontsize=METRIC_SIZE, fontweight="normal", color=INK,
-            linespacing=1.27, zorder=5,
-            bbox=dict(boxstyle="round,pad=0.28", facecolor="white", alpha=0.93,
-                      edgecolor="#CCD7DB", linewidth=0.7))
+    ax.text(0.035, 0.965, label, transform=ax.transAxes, ha="left", va="top",
+            fontsize=METRIC_SIZE, linespacing=1.18, color=INK, zorder=5,
+            bbox=dict(boxstyle="square,pad=0.18", facecolor="white",
+                      edgecolor="none", alpha=0.90))
 
 
-def draw_scatter(ax, x, y, counts, cmap, norm, lim, ticks):
+def density_histograms(x, preds, width):
+    # Same zero-anchored square bins and same samples as the original plot.
+    low = min(0.0, float(x.min()), *(float(y.min()) for y in preds))
+    high = max(1.0, float(x.max()), *(float(y.max()) for y in preds))
+    start = math.floor(low/width)
+    end = math.floor(high/width)+1
+    if end-start > 2500:
+        raise ValueError("Too many density bins; increase --bin-years or check extreme ages.")
+    edges = np.arange(start, end+1, dtype=float)*width
+    matrices = []
+    for y in preds:
+        # Integer bin indices exactly match density_counts, including edge points.
+        ix = np.floor(x/width).astype(np.int64)-start
+        iy = np.floor(y/width).astype(np.int64)-start
+        n = len(edges)-1
+        h = np.bincount(ix*n+iy, minlength=n*n).reshape(n,n)
+        if h.sum() != len(x):
+            raise RuntimeError("Density binning lost observations")
+        matrices.append(h)
+    return edges, matrices
+
+
+def draw_scatter(ax, x, y, hist, edges, width, cmap, norm, lim, ticks, density_style):
     style_axes(ax)
     ax.set(xticks=ticks, yticks=ticks, xlim=lim, ylim=lim, aspect="equal")
-    ax.grid(color=GRID, lw=0.62)
-    ax.set_xlabel("Observed forest age (years)", labelpad=6)
-    ax.set_ylabel("Predicted forest age (years)", labelpad=6)
-    order = np.argsort(counts, kind="stable")
-    size = float(np.clip(1500 / np.sqrt(len(x)), 3.6, 19.0))
-    ax.scatter(x[order], y[order], c=counts[order], norm=norm, cmap=cmap,
-               s=size, marker="o", linewidths=0, rasterized=True, zorder=2)
-    ax.plot(lim, lim, color="#39576A", lw=1.15, ls=(0, (5, 4)), zorder=3,
-            path_effects=[withStroke(linewidth=2.2, foreground=(1, 1, 1, 0.75))])
-
-
-def density_key(fig, box, cmap, norm, peak):
-    ax = fig.add_axes(box)
-    if peak == 1:
-        ax.set_facecolor(cmap(0.0))
-        ax.set(xticks=[], yticks=[0.5], yticklabels=["1"])
-        for spine in ax.spines.values():
-            spine.set_visible(False)
-        ax.yaxis.tick_right()
-        ax.yaxis.set_label_position("right")
+    # No grid behind the density layer. Matplotlib clips the display at the
+    # chosen axis limits; no data are removed or changed in the metrics.
+    if density_style == "bins":
+        ax.pcolormesh(edges, edges, np.ma.masked_equal(hist.T, 0),
+                      cmap=cmap, norm=norm, shading="flat", linewidth=0,
+                      antialiased=False, rasterized=True, zorder=2)
     else:
-        powers = [10**i for i in range(math.floor(math.log10(peak)) + 1)]
-        if peak < 10:
-            powers = sorted(set([1, peak]))
-        cb = fig.colorbar(ScalarMappable(norm=norm, cmap=cmap), cax=ax,
-                          ticks=ticker.FixedLocator(powers),
-                          format=ticker.StrMethodFormatter("{x:.0f}"))
-        cb.outline.set_visible(False)
-        cb.minorticks_off()
-    ax.yaxis.set_minor_locator(ticker.NullLocator())
-    ax.yaxis.set_minor_formatter(ticker.NullFormatter())
-    ax.tick_params(which="minor", length=0, width=0, left=False, right=False)
-    ax.tick_params(which="major", length=3, width=0.75, pad=3,
-                   labelsize=TICK_SIZE, colors=INK)
-    ax.set_ylabel("count", labelpad=6, fontsize=LABEL_SIZE, color=INK)
+        counts = density_counts(x, y, width)
+        order = np.argsort(counts, kind="stable")
+        size = float(np.clip(280/np.sqrt(len(x)), 0.7, 5.0))
+        ax.scatter(x[order], y[order], c=counts[order], norm=norm, cmap=cmap,
+                   s=size, marker="o", linewidths=0, rasterized=True, zorder=2)
+    ax.plot(lim, lim, color="#454B50", lw=0.65, ls=(0, (4, 3)), zorder=3,
+            path_effects=[withStroke(linewidth=1.4, foreground=(1, 1, 1, 0.82))])
 
 
-def lower_axes(ax, names):
+def density_key(fig, box, cmap, norm, peak, width):
+    ax = fig.add_axes(box)
+    ticks = [10**i for i in range(math.floor(math.log10(max(peak, 1)))+1)]
+    if peak <= 1:
+        ticks = [1]
+    elif peak < 10:
+        ticks = [1, peak]
+    cb = fig.colorbar(ScalarMappable(norm=norm, cmap=cmap), cax=ax,
+                      ticks=ticker.FixedLocator(ticks),
+                      format=ticker.StrMethodFormatter("{x:.0f}"))
+    cb.outline.set_visible(False)
+    cb.minorticks_off()
+    ax.tick_params(which="major", length=2.1, width=0.5, pad=2.0,
+                   labelsize=7.1, colors=INK)
+    ax.tick_params(which="minor", length=0)
+    ax.set_ylabel("Plots per bin", fontsize=7.5, labelpad=3.0, color=INK)
+
+
+def lower_axes(ax, names, show_names=True):
     style_axes(ax)
     ax.set_yticks(np.arange(len(names)))
-    ax.set_yticklabels(names, fontsize=14.0, color=INK, fontweight="normal")
+    ax.set_yticklabels(names if show_names else [""]*len(names),
+                       fontsize=TICK_SIZE, color=INK)
     ax.set_ylim(len(names)-0.5, -0.5)
     ax.spines["left"].set_visible(False)
-    ax.tick_params(axis="y", length=0, pad=8)
-    ax.grid(axis="x", color=GRID, linewidth=0.65)
+    ax.tick_params(axis="y", length=0, pad=4.5)
+    ax.grid(axis="x", color=GRID, linewidth=0.45)
 
 
 def draw_figure(x, preds, metrics, gain, summary, meta, width, options):
@@ -325,98 +344,152 @@ def draw_figure(x, preds, metrics, gain, summary, meta, width, options):
     names = part.feature.tolist()
     rows = len(part)
     n_models = int(part.n_models.iloc[0])
-    counts = [density_counts(x, y, width) for y in preds]
-    peak = max(int(z.max()) for z in counts)
-    norm = colors.LogNorm(vmin=1, vmax=max(peak, 2))
+    edges, matrices = density_histograms(x, preds, width)
+    # Use one shared normalization for the two visible density panels.
+    # Zero-anchored bins never straddle zero, so restricting the normalization
+    # to the displayed quadrant is exact and does not change any bin counts.
+    if options.age_axis == "zero":
+        visible = np.flatnonzero(edges[:-1] >= 0.0)
+        peak = max((int(h[np.ix_(visible, visible)].max())
+                    for h in matrices), default=0) if len(visible) else 0
+        high = max(float(edges[-1]), width)
+        lim = (0.0, high * 1.008)
+    else:
+        peak = max(int(h.max()) for h in matrices)
+        pad = 0.008*(edges[-1]-edges[0])
+        lim = (edges[0]-pad, edges[-1]+pad)
+    norm = colors.LogNorm(vmin=1, vmax=max(peak, 2), clip=True)
     cmap = colors.LinearSegmentedColormap.from_list(
-        "plot_density", ["#C9E6E7", "#76C7BD", "#269F9C", "#1C779B",
-                         "#2B5082", "#142D56", "#0A1C37"], N=512)
-
-    # Common limits cover the entire observed and predicted range, including
-    # negative predictions and forest ages above 300 years if present.
-    low = min(0.0, x.min(), *(y.min() for y in preds))
-    high = max(1.0, x.max(), *(y.max() for y in preds))
-    pad = 0.016 * max(high - low, 1)
-    lim = (low - pad, high + pad * 1.65)
-    ticks = ticker.MaxNLocator(nbins=6, steps=[1, 2, 2.5, 5, 10]).tick_values(low, high)
+        "journal_density_warm", DENSITY_COLORS, N=256)
+    ticks = ticker.MaxNLocator(nbins=5, steps=[1, 2, 2.5, 5, 10]).tick_values(*lim)
     ticks = ticks[(ticks >= lim[0]) & (ticks <= lim[1])]
+    if options.age_axis == "zero" and not np.any(np.isclose(ticks, 0.0)):
+        ticks = np.r_[0.0, ticks]
 
-    # All geometry is in points, independent of the export resolution.
-    left, side, gutter = 80.0, 347.0, 94.0
-    right = left + side + gutter
-    base = 55.0
-    lower_height = max(4, rows) * (25.5 if rows <= 12 else 22.0)
-    lower_top = base + lower_height
-    upper_base = lower_top + 114.0
-    upper_top = upper_base + side
-    fw, fh = right + side + 101.0, upper_top + 38.0
+    # 180 mm nominal two-column width; geometry in physical points.
+    fw = 510.236
+    left, right, side = 42.0, 266.0, 191.0
+    base = 41.0
+    row_h = 16.0 if rows <= 14 else 14.0
+    lower_height = max(rows, 1)*row_h
+    lower_top = base+lower_height
+    upper_base = lower_top+69.0
+    upper_top = upper_base+side
+    fh = upper_top+23.0
     fig = plt.figure(figsize=(fw/72, fh/72), facecolor="white")
 
-    def box(x0, y0, w, h):
+    def box(x0,y0,w,h):
         return [x0/fw, y0/fh, w/fw, h/fh]
 
-    def note(x0, y0, text, align="left"):
-        return fig.text(x0/fw, y0/fh, text, fontsize=NOTE_SIZE,
-                        ha=align, va="center", color=INK, fontweight="normal")
+    def note(x0,y0,text,align="left",fontsize=NOTE_SIZE):
+        return fig.text(x0/fw,y0/fh,text,fontsize=fontsize,ha=align,va="center",color=INK)
 
     folds = int(meta.get("folds") or 0)
     cv_label = f"{folds}-fold CV" if folds else "CV"
-    titles = ["Random " + cv_label, "Spatial K-means " + cv_label]
-    for i, x0 in enumerate([left, right]):
-        panel_title(fig, x0, upper_top + 12, "ab"[i], titles[i])
-        ax = fig.add_axes(box(x0, upper_base, side, side))
-        draw_scatter(ax, x, preds[i], counts[i], cmap, norm, lim, ticks)
-        add_metrics(ax, metrics[i])
-    density_key(fig, box(right+side+13, upper_base, 9.0, side),
-                cmap, norm, peak)
+    titles = ["Random "+cv_label, "Spatial K-means "+cv_label]
+    for i,x0 in enumerate([left,right]):
+        panel_title(fig,x0,upper_top+8,"ab"[i],titles[i])
+        ax = fig.add_axes(box(x0,upper_base,side,side))
+        draw_scatter(ax,x,preds[i],matrices[i],edges,width,cmap,norm,lim,ticks,
+                     options.density_style)
+        add_metrics(ax,metrics[i])
+    # Shared axis labels reduce repetition while retaining units.
+    fig.text(11.0/fw,(upper_base+side/2)/fh,"Predicted forest age (years)",
+             rotation=90,ha="center",va="center",fontsize=LABEL_SIZE,color=INK)
+    note((left+right+side)/2,upper_base-23.0,"Observed forest age (years)",
+         align="center",fontsize=LABEL_SIZE)
+    density_key(fig,box(right+side+10.0,upper_base,6.0,side),cmap,norm,peak,width)
 
-    # Rows are in exactly the same order in c and d. Only the vertical
-    # placement of regional dots is jittered. Horizontal values are exact.
-    panel_title(fig, left, lower_top+36, "c", "Variable importance")
-    panel_title(fig, right, lower_top+36, "d", "RFECV selection")
-    gain_w = side-115.0
-    freq_w = side-84.0
-    gain_col = left + side - 49
-    freq_col = right + side - 31
-    ax_g = fig.add_axes(box(left, base, gain_w, lower_height))
-    ax_s = fig.add_axes(box(right, base, freq_w, lower_height))
-    lower_axes(ax_g, names)
-    lower_axes(ax_s, names)
+    # Identical row coordinates; keep the predictor labels on BOTH panels.
+    panel_title(fig,left,lower_top+23,"c","Variable importance")
+    panel_title(fig,right,lower_top+23,"d","RFECV selection")
+    gain_w, freq_w = 132.0, 145.0
+    gain_col, freq_col = 211.0, 445.0
+    ax_g=fig.add_axes(box(left,base,gain_w,lower_height))
+    ax_s=fig.add_axes(box(right,base,freq_w,lower_height))
+    lower_axes(ax_g,names,True)
+    lower_axes(ax_s,names,True)
 
-    small_dot = "#8CBCC6"
-    for offset, color, size, label in [(4, small_dot, 7, "Region"), (86, TEAL, 10, "Mean")]:
-        fig.add_artist(Line2D([(left+offset)/fw], [(lower_top+13)/fh],
-                              transform=fig.transFigure, linestyle="none",
-                              marker="o", color=color, markersize=size))
-        note(left+offset+10, lower_top+13, label)
-    note(gain_col, lower_top+13, "Mean \u00b1 SD (%)", align="center")
-    note(right, lower_top+13, f"Models: {n_models}")
-    note(freq_col, lower_top+13, "Selected", align="center")
+    # Legend: box = IQR, central line = median, diamond = mean.
+    # The whiskers extend to the most extreme observations within 1.5 IQR.
+    legend_y=lower_top+8.5
+    legend_x=left+1.5
+    fig.add_artist(Rectangle((legend_x/fw, (legend_y-2.6)/fh),
+                            9.5/fw, 5.2/fh, transform=fig.transFigure,
+                            facecolor=BOX_FILL, edgecolor=BOX_EDGE, lw=0.65))
+    fig.add_artist(Line2D([(legend_x+4.75)/fw]*2,
+                          [(legend_y-2.6)/fh,(legend_y+2.6)/fh],
+                          transform=fig.transFigure,color=MEDIAN_COLOR,lw=0.9))
+    note(legend_x+13,legend_y,"IQR",fontsize=7.1)
+    pos=left+43
+    fig.add_artist(Line2D([pos/fw],[legend_y/fh],transform=fig.transFigure,
+                         linestyle="none",marker="D",markerfacecolor=MEAN_COLOR,
+                         markeredgecolor="white",markeredgewidth=0.45,markersize=4.5))
+    note(pos+6.0,legend_y,"Mean",fontsize=7.1)
+    pos=left+86
+    fig.add_artist(Line2D([pos/fw],[legend_y/fh],transform=fig.transFigure,
+                         linestyle="none",marker="o",markerfacecolor=REGION_DOT,
+                         markeredgecolor="none",alpha=0.60,markersize=3.4))
+    note(pos+5.0,legend_y,"Outliers" if options.hide_region_points else "Region",fontsize=7.1)
+    note(gain_col,legend_y,"Mean \u00b1 SD (%)",align="center",fontsize=7.2)
+    note(freq_col,legend_y,"Selected",align="center",fontsize=7.2)
 
-    maximum = max(float(gain[names].max().max()), 1.0)
-    step_ticks = ticker.MaxNLocator(nbins=4, steps=[1, 2, 2.5, 5, 10]).tick_values(0, maximum)
-    bound = min(100.0, step_ticks[-1])
-    ax_g.set_xticks(step_ticks[step_ticks <= bound])
-    ax_g.set_xlim(-0.02 * bound, 1.023 * bound)
-    ax_g.set_xlabel("Relative gain (%)", labelpad=6)
-    rng = np.random.default_rng(42)
-    ax_s.set_xticks([0, 25, 50, 75, 100])
-    ax_s.set_xlim(0, 100)
-    ax_s.set_xlabel("Selection frequency (%)", labelpad=6)
+    # Square-root scale is optional, explicitly labeled; values stay in percent.
+    if options.gain_scale == "sqrt":
+        def forward(v):
+            v = np.asarray(v)
+            return np.sign(v)*np.sqrt(np.abs(v))
+        def inverse(v):
+            v = np.asarray(v)
+            return np.sign(v)*np.square(v)
+        ax_g.set_xscale("function", functions=(forward,inverse))
+        ax_g.set_xticks([0,5,20,50,100])
+        ax_g.set_xlim(0,104.0)
+        ax_g.set_xlabel("Relative gain (%)", labelpad=3.0)
+    else:
+        ax_g.set_xticks([0,25,50,75,100])
+        ax_g.set_xlim(0,104.0)
+        ax_g.set_xlabel("Relative gain (%)",labelpad=3.0)
+    ax_g.xaxis.set_minor_locator(ticker.NullLocator())
+    ax_s.set_xticks([0,25,50,75,100])
+    ax_s.set_xlim(0,101.5)
+    ax_s.set_xlabel("Selection frequency (%)",labelpad=3.0)
 
-    for i, row in enumerate(part.itertuples(index=False)):
-        vals = gain[row.feature].to_numpy(dtype=float)
-        jitter = rng.uniform(-0.245, 0.245, len(vals)) if len(vals) > 1 else np.zeros(1)
-        ax_g.scatter(vals, i+jitter, s=12.0, c=small_dot, alpha=0.48,
-                     linewidths=0, zorder=2)
-        ax_g.scatter([row.mean_gain_pct], [i], s=85, c=TEAL,
-                     edgecolor="white", linewidths=1.05, zorder=3)
-        cy = lower_top - (i+0.5)*lower_height/rows
-        note(gain_col, cy, f"{fmt(row.mean_gain_pct)} \u00b1 {fmt(row.sd_gain_pct)}",
-             align="center")
-        ax_s.barh(i, 100, height=0.53, color="#F1F4F5", zorder=1.6)
-        ax_s.barh(i, row.selection_pct, height=0.53, color=OCHRE, zorder=2)
-        note(freq_col, cy, f"{int(row.n_selected)}/{n_models}", align="center")
+    # Draw all regional values before boxes, preserving genuine zeros.
+    # No feature weights, predictions, or model selection statistics change.
+    rng=np.random.default_rng(42)
+    vals_by_feature=[gain[name].to_numpy(dtype=float) for name in names]
+    if not options.hide_region_points:
+        for i,vals in enumerate(vals_by_feature):
+            jitter=rng.uniform(-0.31,0.31,len(vals)) if len(vals)>1 else np.zeros(1)
+            ax_g.scatter(vals,i+jitter,s=4.5,c=REGION_DOT,alpha=0.25,
+                         linewidths=0,zorder=2,clip_on=False,rasterized=True)
+
+    # Compute quantiles and Tukey whiskers in the ORIGINAL percentage units.
+    # The optional square-root transform only changes the display geometry.
+    ax_g.boxplot(vals_by_feature,positions=np.arange(rows),vert=False,
+                 widths=0.43,whis=1.5,patch_artist=True,manage_ticks=False,
+                 showfliers=options.hide_region_points,showmeans=False,
+                 boxprops=dict(facecolor=BOX_FILL,edgecolor=BOX_EDGE,linewidth=0.8),
+                 whiskerprops=dict(color=BOX_EDGE,linewidth=0.7),
+                 capprops=dict(color=BOX_EDGE,linewidth=0.7),
+                 medianprops=dict(color=MEDIAN_COLOR,linewidth=1.05),
+                 flierprops=dict(marker="o",markersize=2.2,markerfacecolor=REGION_DOT,
+                                 markeredgecolor="none",alpha=0.5),zorder=3)
+
+    for i,row in enumerate(part.itertuples(index=False)):
+        ax_g.scatter([row.mean_gain_pct],[i],s=22,marker="D",c=MEAN_COLOR,
+                     edgecolor="white",linewidths=0.55,zorder=5,clip_on=False)
+        cy=lower_top-(i+0.5)*lower_height/rows
+        note(gain_col,cy,f"{fmt(row.mean_gain_pct,2)} \u00b1 {fmt(row.sd_gain_pct,2)}",
+             align="center",fontsize=7.2)
+        # A light 100% reference track and slim, unified green bars.
+        ax_s.barh(i,100,height=0.43,color=BAR_TRACK,zorder=1.6)
+        ax_s.barh(i,row.selection_pct,height=0.43,color=BAR_COLOR,zorder=2)
+        note(freq_col,cy,f"{int(row.n_selected)}/{n_models}",align="center",fontsize=7.4)
+    # Keep both y axes and force exact row alignment after boxplot drawing.
+    lower_axes(ax_g,names,True)
+    lower_axes(ax_s,names,True)
     return fig
 
 
@@ -439,11 +512,19 @@ def run(args):
     print(f"[DATA] {len(x)} paired plots, {len(regions)} regional models, CV mode: {mode}")
     if mode == "fixed":
         print("[NOTE] Fixed hyperparameters and feature selection: internal CV estimates.")
+    below_zero = {method: int(np.count_nonzero((x < 0) | (y < 0)))
+                  for method, y in zip(METHODS, predictions)}
+    if args.age_axis == "zero":
+        for method, count in below_zero.items():
+            print(f"[DISPLAY] {method}: {count}/{len(x)} rows below zero "
+                  f"({100*count/len(x):.3f}%) outside axes; metrics unchanged.", flush=True)
     output = args.out.expanduser()
     output.mkdir(parents=True, exist_ok=True)
     stem = output / STEM
     style = {
-        "font.family": "DejaVu Sans", "font.size": NOTE_SIZE, "font.weight": "normal",
+        "font.family": "sans-serif",
+        "font.sans-serif": ["Arial", "Liberation Sans", "DejaVu Sans"],
+        "font.size": NOTE_SIZE, "font.weight": "normal",
         "text.color": INK, "axes.labelsize": LABEL_SIZE, "axes.labelcolor": INK,
         "axes.labelweight": "normal", "axes.titleweight": "normal",
         "xtick.color": INK, "ytick.color": INK, "axes.facecolor": "white",
@@ -458,7 +539,7 @@ def run(args):
                 path = stem.with_suffix(ext)
                 params = {"pil_kwargs": {"compression": "tiff_lzw"}} if ext == ".tif" else {}
                 fig.savefig(path, facecolor="white", dpi=args.dpi,
-                            bbox_inches="tight", pad_inches=0.14, **params)
+                            **params)
                 print(f"[SAVED] {path}", flush=True)
         finally:
             plt.close(fig)
@@ -467,6 +548,25 @@ def run(args):
                        for method, result in zip(METHODS, metrics)])
     df.to_csv(output / "02_OOF_metrics.csv", index=False, encoding="utf-8-sig")
     summary.to_csv(output / "03_variable_importance_all.csv", index=False, encoding="utf-8-sig")
+    # Record visual encoding choices independently of the unchanged statistics.
+    (output / "04_figure_metadata.json").write_text(json.dumps({
+        "density_style": args.density_style,
+        "density_palette": DENSITY_COLORS,
+        "age_axis": args.age_axis,
+        "below_zero_rows": below_zero,
+        "hidden_rows": below_zero if args.age_axis == "zero" else {m: 0 for m in METHODS},
+        "metrics_use_all_oof_rows": True,
+        "density_normalization": "Shared log count scale for visible bins",
+        "bin_width_years": width,
+        "gain_axis_scale": args.gain_scale,
+        "gain_summary": "Equal-weight final regional models, mean and sample SD",
+        "gain_boxplot": "Median, Q1-Q3, Tukey whiskers (1.5 IQR); mean shown as diamond; quantiles in original percentage units",
+        "all_regional_points": not args.hide_region_points,
+        "selection_summary": "Number of final regional models selecting each predictor",
+        "cv_mode": mode, "folds": meta.get("folds"),
+        "n_plots": len(x), "n_regions": len(regions),
+        "figure_width_mm": 180, "dpi": args.dpi
+    }, indent=2), encoding="utf-8")
     print("[DONE] All predictors are included in 03_variable_importance_all.csv")
 
 
