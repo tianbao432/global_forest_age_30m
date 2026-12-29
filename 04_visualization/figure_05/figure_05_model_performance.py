@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -25,6 +26,7 @@ DEFAULT_OUT = ROOT / "redults_plot" / "journal_final"
 STEM = "01_XGB_CV_and_variable_importance"
 METHODS = ("random", "kmeans")
 FEATURE_TABLE = "final_model_importance.csv"
+EVALUATION_VERSION = "full-training-pool-v1"
 INK = "#000000"
 GRID = "#E8EBEB"
 # Sequential density palette: pale blue-green -> deep teal -> navy.
@@ -61,6 +63,8 @@ def arguments():
     p.add_argument("--hide-region-points", action="store_true",
                    help="Show only boxplots, outliers and means in panel c")
     p.add_argument("--dpi", type=int, default=600)
+    p.add_argument("--check-only", action="store_true",
+                   help="Validate saved results without writing figures or tables")
     a = p.parse_args()
     if a.top < 1 or not 80 <= a.dpi <= 900:
         p.error("Use --top >= 1 and --dpi between 80 and 900")
@@ -75,7 +79,8 @@ def load_csv(path, required):
             f"Missing export: {path}. Use --input-dir to point to a complete "
             "training run or evaluation folder, not a mapping-only export."
         )
-    df = pd.read_csv(path, encoding="utf-8-sig", low_memory=False)
+    df = pd.read_csv(path, encoding="utf-8-sig", low_memory=False,
+                     float_precision="round_trip")
     missing = set(required) - set(df.columns)
     if missing or df.empty:
         raise ValueError(f"{path.name}: empty table or missing fields {sorted(missing)}")
@@ -86,12 +91,63 @@ def load_csv(path, required):
     return df
 
 
+def positive_integer(value, name):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a positive integer") from None
+    if isinstance(value, bool) or not np.isfinite(number) or number <= 0 or number % 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return int(number)
+
+
+def read_metadata(folder):
+    """Read current exports while accepting legacy numeric region counts."""
+    report = folder / "report_metadata.json"
+    if not report.is_file():
+        print("[NOTE] No report_metadata.json; completion status cannot be verified.")
+        return {}
+    meta = json.loads(report.read_text(encoding="utf-8-sig"))
+    if not isinstance(meta, dict):
+        raise ValueError(f"Expected a JSON object in {report}")
+    if "complete" in meta and meta["complete"] is not True:
+        raise ValueError("Training/evaluation is not marked complete. Finish the run first.")
+    if meta.get("folds") is not None:
+        meta["folds"] = positive_integer(meta["folds"], "folds")
+        if meta["folds"] < 2:
+            raise ValueError("Cross-validation requires at least two folds")
+
+    version = meta.get("evaluation_version")
+    if version is not None and version != EVALUATION_VERSION:
+        raise ValueError(f"Unsupported evaluation_version: {version}")
+    if version == EVALUATION_VERSION:
+        if meta.get("complete") is not True or meta.get("folds") != 10:
+            raise ValueError("Current exports must be complete and use 10-fold CV")
+        if meta.get("regions") is None:
+            raise ValueError("Missing region inventory in report_metadata.json")
+        required = [folder.parent / "run_config.json", folder / "final_model_settings.csv",
+                    folder / "cv_metrics.csv"]
+        missing = [str(path) for path in required if not path.is_file()]
+        if missing:
+            raise FileNotFoundError("Missing current-run exports:\n" + "\n".join(missing))
+        config = json.loads(required[0].read_text(encoding="utf-8-sig"))
+        signature = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+        if signature != meta.get("signature"):
+            raise ValueError("report_metadata.json and run_config.json belong to different runs")
+        # This exporter selects parameters and predictors once before evaluation.
+        meta["cv_mode"] = "fixed"
+    return meta
+
+
 def read_predictions(folder, meta):
-    """Align the same observations by SOURCE_ROW, never by file order."""
+    """Align unique global OOF rows; regional BIOME pools can overlap."""
     frames = []
     for method in METHODS:
         path = folder / f"{method}_OOF_predictions.csv"
-        df = load_csv(path, ["SOURCE_ROW", "REGION_ID", "observed_AGE", "predicted_AGE"])
+        required = ["SOURCE_ROW", "REGION_ID", "observed_AGE", "predicted_AGE"]
+        if meta.get("evaluation_version") == EVALUATION_VERSION:
+            required += ["MODEL_BIOME", "fold"]
+        df = load_csv(path, required)
         ids = pd.to_numeric(df.SOURCE_ROW, errors="raise")
         if (ids.isna().any() or ids.duplicated().any() or
                 (ids <= 0).any() or (ids % 1 != 0).any()):
@@ -120,8 +176,16 @@ def read_predictions(folder, meta):
             raise ValueError("Biome assignment differs for the same plot")
 
     counts = a.REGION_ID.value_counts()
-    if meta.get("regions") is not None and len(counts) != int(meta["regions"]):
-        raise ValueError("Region count disagrees with report_metadata.json")
+    reported = meta.get("regions")
+    if isinstance(reported, list):
+        if not reported or any(not isinstance(r, str) or not r.strip() for r in reported):
+            raise ValueError("Invalid region IDs in report_metadata.json")
+        names = [r.strip() for r in reported]
+        if len(set(names)) != len(names) or set(names) != set(counts.index):
+            raise ValueError("Region IDs disagree with report_metadata.json")
+    elif reported is not None:
+        if len(counts) != positive_integer(reported, "regions"):
+            raise ValueError("Region count disagrees with report_metadata.json")
     settings = folder / "final_model_settings.csv"
     if settings.is_file():
         model_info = load_csv(settings, ["REGION_ID", "N_ASSIGNED"])
@@ -497,8 +561,7 @@ def run(args):
     folder = args.input_dir.expanduser()
     if (folder / "evaluation").is_dir():
         folder = folder / "evaluation"
-    report = folder / "report_metadata.json"
-    meta = json.loads(report.read_text(encoding="utf-8-sig")) if report.is_file() else {}
+    meta = read_metadata(folder)
     width = float(args.bin_years if args.bin_years is not None
                   else meta.get("bin_width_years", 5.0))
     if not np.isfinite(width) or width <= 0:
@@ -512,6 +575,9 @@ def run(args):
     print(f"[DATA] {len(x)} paired plots, {len(regions)} regional models, CV mode: {mode}")
     if mode == "fixed":
         print("[NOTE] Fixed hyperparameters and feature selection: internal CV estimates.")
+    if args.check_only:
+        print("[CHECK] Input tables and pooled metrics passed. No files were written.")
+        return
     below_zero = {method: int(np.count_nonzero((x < 0) | (y < 0)))
                   for method, y in zip(METHODS, predictions)}
     if args.age_axis == "zero":
