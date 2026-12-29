@@ -1,42 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Train 155 regional XGBoost models for 02_GLOBAL_155_Age30_map.py.
+"""Train regional XGBoost models and evaluate every training-pool observation.
 
-By default each region runs one 20-candidate search and one RFECV pass
-using three-fold CV. Random and spatial 10-fold CV reuse these settings,
-refitting XGBoost on each fold's training rows. These scores are internal
-estimates because selection uses the full regional training pool.
-
-The all_xgb directory contains the full registry and final native Boosters.
-Each BIOME model fits its whole biome and scores only its assigned plots.
+Select parameters and predictors once per model using the original 3-fold
+search/RFECV. Refit each of 10 random and 10 geographic K-means folds.
+Run 03_XGB_visualization.py afterwards to draw the saved results.
 
   python -u 01_GLOBAL_155_XGB_train.py --check-only
   python -u 01_GLOBAL_155_XGB_train.py --resume
 """
 import argparse
+import gc
 import hashlib
 import json
 import re
-import shutil
 import sqlite3
 import sys
-import tempfile
 import zlib
 from pathlib import Path
 
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
-from matplotlib import colors, ticker
-import sklearn
-from threadpoolctl import threadpool_limits
 import numpy as np
 import pandas as pd
+import sklearn
+import xgboost as xgb
 from sklearn.cluster import KMeans
 from sklearn.feature_selection import RFECV
 from sklearn.model_selection import KFold, RandomizedSearchCV
+from threadpoolctl import threadpool_limits
 from xgboost import XGBRegressor
-import xgboost as xgb
 
 ROOT = Path('/data/global_carbon_sink/tianbao_age_mapping2020')
 ECO = ROOT / 'Ecoregions'
@@ -67,26 +58,12 @@ SEARCH_SPACE = {
     'reg_lambda': [0.5, 1.0, 3.0, 10.0, 20.0],
     'reg_alpha': [0.0, 0.1, 0.5, 1.0, 3.0],
 }
-VERSION = 'regional-age-v5'
-LEGACY = 'global155-once-tuned-fixed-rfecv-cv-v4-foldchecked'
+VERSION = 'regional-age-v6-fullpool'
+EVALUATION_VERSION = 'full-training-pool-v1'
+FOLDS = 10
 METHODS = ('random', 'kmeans')
 LABELS = {'random': 'Random CV', 'kmeans': 'Spatial K-means CV'}
 
-
-def add_training_options(parser):
-    """Keep the training defaults together for both the CLI and the run log."""
-    cv = parser.add_argument_group('Model selection and validation')
-    cv.add_argument('--cv-mode', choices=['fixed', 'nested'], default='fixed',
-                    help='Select settings once per region or repeat selection in each outer fold')
-    cv.add_argument('--trials', type=int, default=20, help='Random parameter combinations per search')
-    cv.add_argument('--inner-folds', type=int, default=3, help='Folds for both search and RFECV')
-    cv.add_argument('--rfe-step', type=int, default=2, help='Predictors removed per RFECV step')
-    cv.add_argument('--min-features', type=int, default=5, help='Minimum predictors retained by RFECV')
-    cv.add_argument('--folds', type=int, default=10, help='Folds for each evaluation method')
-    cv.add_argument('--min-samples', type=int, default=200)
-    cv.add_argument('--seed', type=int, default=42)
-    cv.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
-    cv.add_argument('--threads', type=int, default=12)
 
 
 def log(message):
@@ -132,9 +109,6 @@ def scores(observed, predicted):
     return dict(N=len(a), R2=1 - np.sum(e**2) / sst if sst > 0 else np.nan,
                 RMSE=np.sqrt(np.mean(e**2)), MAE=np.mean(np.abs(e)),
                 Bias=np.mean(e), r=corr)
-
-
-# Training data and region assignment
 
 
 def read_region_map(path, mapping=False):
@@ -280,9 +254,6 @@ def digest(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
 
 
-# Selection and final model fitting
-
-
 def regressor(args, seed, params):
     return XGBRegressor(objective='reg:squarederror', tree_method='hist',
                         device=args.device, n_jobs=args.threads, random_state=seed,
@@ -343,29 +314,26 @@ def verified_model(folder, signature, row):
 
 
 def final_model(pool, row, features, args, signature, seed):
-    """Select settings on the regional training pool and save the final native Booster."""
-    rid = row.REGION_ID
-    folder = args.output / rid
+    folder = args.output / row.REGION_ID
     folder.mkdir(parents=True, exist_ok=True)
     path, meta = folder / 'model.json', folder / 'model_info.json'
-    if not (args.resume and meta.is_file() and path.is_file()):
+    if args.resume and meta.is_file() and path.is_file():
+        log(f'{row.REGION_ID} | reuse verified final model')
+    else:
         choice = select_settings(pool, features, args, seed)
         model = fit_model(pool, choice, args, seed)
-        tmp = folder / 'model.tmp.json'
-        model.get_booster().save_model(str(tmp))
-        tmp.replace(path)
-        policy = ('Train-only selection within each outer fold' if args.cv_mode == 'nested'
-                  else 'Full-pool selection before CV; non-nested')
-        info = dict(signature=signature, REGION_ID=rid, REGION_NAME=str(row.REGION_NAME),
-                    MODEL_LEVEL=str(row.MODEL_LEVEL), MODEL_BIOME=int(row.MODEL_BIOME),
-                    training_samples=len(pool), N_ASSIGNED=int(row.N_ASSIGNED),
+        temp = folder / 'model.tmp.json'
+        model.get_booster().save_model(str(temp))
+        temp.replace(path)
+        info = dict(signature=signature, REGION_ID=row.REGION_ID,
+                    REGION_NAME=str(row.REGION_NAME), MODEL_LEVEL=str(row.MODEL_LEVEL),
+                    MODEL_BIOME=int(row.MODEL_BIOME), training_samples=len(pool),
+                    N_ASSIGNED=int(row.N_ASSIGNED),
                     n_estimators=int(choice['best_params']['n_estimators']),
-                    **choice, cv_selection_policy=policy, model_sha256=sha256(path))
+                    **choice, model_sha256=sha256(path))
         json_save(info, meta)
+        del model
     return verified_model(folder, signature, row)
-
-
-# Model verification and map export
 
 
 def check_mapping_export(folder, region_path):
@@ -435,33 +403,6 @@ def export_raster_paths(folder, config, used):
     log('Raster paths exported. Use --raster-map with the mapper and verify EPSG:4326.')
 
 
-def export_for_map(source, target, region_path):
-    """Stage an existing run, verify the staged files, then publish together."""
-    if source == target or source in target.parents or target in source.parents:
-        raise ValueError('Use separate source and destination directories')
-    if target.exists() and (not target.is_dir() or any(target.iterdir())):
-        raise FileExistsError(f'Preserving existing models in {target}. '
-                              f'Use --models {source} when mapping or choose another --output.')
-    if not (source / STATUS).is_file():
-        raise ValueError(f'No completed training status in {source}')
-    rows = pd.read_csv(source / STATUS, encoding='utf-8-sig', keep_default_na=False)
-    if sorted(rows.REGION_ID) != list(REGION_IDS) or not rows.FIT_STATUS.eq('OK').all():
-        raise ValueError('Wait for all 155 regions to finish before exporting')
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.map_export_', dir=target.parent) as tmp:
-        stage = Path(tmp) / 'models'
-        stage.mkdir()
-        for name in (CONFIG, REGISTRY, STATUS):
-            shutil.copy2(source / name, stage / name)
-        for rid in REGION_IDS:
-            (stage / rid).mkdir()
-            for name in ('model.json', 'model_info.json'):
-                shutil.copy2(source / rid / name, stage / rid / name)
-        config, used = check_mapping_export(stage, region_path)
-        export_raster_paths(stage, config, used)
-        stage.rename(target)
-
-
 def importance_table(info, booster, features):
     """Normalize split gain within one final mapping model, never across folds."""
     selected = set(info['features'])
@@ -478,9 +419,6 @@ def importance_table(info, booster, features):
     return table.sort_values(['total_gain', 'selected'], ascending=False, kind='stable')
 
 
-# Random and spatial cross-validation
-
-
 def outer_splits(pool, method, folds, seed):
     if method == 'random':
         splits = list(KFold(n_splits=folds, shuffle=True, random_state=seed).split(pool))
@@ -494,202 +432,64 @@ def outer_splits(pool, method, folds, seed):
     return splits
 
 
-def predict_fold(train, test, info, features, args, method, fold, seed):
-    """Reuse the feature list and parameters in fixed mode, always refit the trees."""
-    rid = info['REGION_ID']
-    path = args.output / 'checkpoints' / rid / f'{method}_{fold:02d}.json'
+def predict_fold(train, test, info, args, method, fold, seed):
+    path = args.output / 'checkpoints' / info['REGION_ID'] / f'{method}_{fold:02d}.json'
     train_hash = hashlib.sha256(train.SOURCE_ROW.to_numpy().tobytes()).hexdigest()
-    key = digest([info['signature'], info['model_sha256'], rid, method, fold,
-                  train_hash, test.SOURCE_ROW.tolist()])
+    key = digest([info['signature'], info['model_sha256'], info['REGION_ID'], method,
+                  fold, train_hash, test.SOURCE_ROW.tolist()])
     saved = load_json(path) if args.resume and path.is_file() else {}
-    if saved.get('key') != key:
-        settings = info
-        if args.cv_mode == 'nested':
-            settings = select_settings(train, features, args, seed)
-        model = fit_model(train, settings, args, seed)
-        prediction = model.predict(test[settings['features']])
+    if saved.get('key') != key or set(saved) != {'key', 'predictions'}:
+        model = fit_model(train, info, args, seed)
+        model.get_booster().set_param({'device': 'cpu'})
+        prediction = model.predict(test[info['features']])
         saved = dict(key=key, predictions=prediction.tolist())
-        if args.cv_mode == 'nested':
-            saved['selection'] = settings
         json_save(saved, path)
+        del model
     result = np.asarray(saved['predictions'], dtype=float)
     if result.shape != (len(test),) or not np.isfinite(result).all():
         raise RuntimeError(f'Invalid predictions in {path}')
     return result
 
 
-def evaluate(pool, info, features, args, seed):
-    """Score only plots assigned to this region, including for shared BIOME pools."""
+def evaluate(pool, info, args, seed):
+    """Predict every held-out row, including the whole pool of each BIOME model."""
     rid = info['REGION_ID']
-    assigned = pool.REGION_ID.eq(rid).to_numpy(dtype=bool)
-    ids = pool.SOURCE_ROW.to_numpy()
     predictions, diagnostics = {}, []
+    columns = ['SOURCE_ROW', 'REGION_ID', 'MODEL_BIOME', 'Longitude', 'Latitude']
+    if 'year' in pool.columns:
+        columns.append('year')
     for method in METHODS:
         batches = []
-        splits = outer_splits(pool, method, args.folds, seed)
-        for fold, (tr, te) in enumerate(splits, 1):
-            if len(tr) + len(te) != len(pool) or np.intersect1d(tr, te).size:
-                raise RuntimeError(f'Invalid split in {rid}, {method}, fold {fold}')
-            target = te[assigned[te]]
-            diag = dict(REGION_ID=rid, method=method, fold=fold,
-                        N_train=len(tr), N_test=len(te), N_scored_test=len(target))
-            if not len(target):
-                diagnostics.append(dict(**diag, status='NO_ASSIGNED_TEST'))
-                continue
+        for fold, (tr, te) in enumerate(outer_splits(pool, method, FOLDS, seed), 1):
+            if (not len(te) or len(tr) + len(te) != len(pool)
+                    or np.intersect1d(tr, te).size):
+                raise RuntimeError(f'Invalid split: {rid}/{method}/{fold}')
             if len(tr) < max(30, args.inner_folds + 2):
-                raise ValueError(f'Too few training rows in {rid}, {method}, fold {fold}')
+                raise ValueError(f'Too few training rows: {rid}/{method}/{fold}')
             seed_fold = seed + (1000 if method == 'random' else 2000) + fold
-            part = pool.iloc[target]
-            pred = predict_fold(pool.iloc[tr], part, info, features, args, method, fold, seed_fold)
-            keep = ['SOURCE_ROW', 'REGION_ID', 'MODEL_BIOME', 'Longitude', 'Latitude', 'year']
-            batch = part[[c for c in keep if c in part]].copy()
+            part = pool.iloc[te]
+            pred = predict_fold(pool.iloc[tr], part, info, args, method, fold, seed_fold)
+            batch = part[columns].copy()
+            batch.insert(0, 'MODEL_REGION_ID', rid)
             batch['observed_AGE'] = part.AGE.to_numpy(float)
             batch['predicted_AGE'] = pred
             batch['fold'] = fold
             batches.append(batch)
-            metrics = scores(batch.observed_AGE, pred)
-            metrics.pop('N')
-            diagnostics.append(dict(**diag, status='OK', **metrics))
-        combined = pd.concat(batches, ignore_index=True)
-        if (combined.SOURCE_ROW.duplicated().any()
-                or set(combined.SOURCE_ROW) != set(ids[assigned])):
+            metric = scores(batch.observed_AGE, pred)
+            metric.pop('N')
+            diagnostics.append(dict(REGION_ID=rid, method=method, fold=fold,
+                                    N_train=len(tr), N_test=len(te), N_scored_test=len(te),
+                                    status='OK', **metric))
+        combined = pd.concat(batches, ignore_index=True).sort_values('SOURCE_ROW').reset_index(drop=True)
+        if (len(combined) != len(pool) or combined.SOURCE_ROW.duplicated().any()
+                or set(combined.SOURCE_ROW) != set(pool.SOURCE_ROW)
+                or combined.fold.nunique() != FOLDS):
             raise RuntimeError(f'{rid}: incomplete or duplicate {method} predictions')
         predictions[method] = combined
+    keys = ['MODEL_REGION_ID', 'SOURCE_ROW', 'REGION_ID', 'MODEL_BIOME', 'observed_AGE']
+    if not predictions['random'][keys].equals(predictions['kmeans'][keys]):
+        raise RuntimeError(f'{rid}: random and K-means observations differ')
     return predictions, pd.DataFrame(diagnostics)
-
-
-# Figures and evaluation tables
-
-
-INK, MUTED, RULE = '#192F3D', '#465E69', '#DCE5E7'
-TEAL = '#147C77'
-plt.rcParams.update({
-    'font.family': 'DejaVu Sans', 'font.size': 8.5, 'pdf.fonttype': 42,
-    'ps.fonttype': 42, 'axes.spines.top': False, 'axes.spines.right': False,
-    'axes.linewidth': .65, 'axes.edgecolor': MUTED, 'axes.labelcolor': INK,
-    'text.color': INK, 'xtick.color': MUTED, 'ytick.color': MUTED,
-    'xtick.labelsize': 7.4, 'ytick.labelsize': 7.4, 'axes.axisbelow': True,
-    'xtick.major.size': 3, 'ytick.major.size': 3, 'savefig.facecolor': 'white',
-})
-
-
-def save_figure(fig, stem, dpi):
-    stem.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        fig.savefig(stem.with_suffix('.png'), dpi=dpi)
-    finally:
-        plt.close(fig)
-
-
-def number(value, fmt='.2f'):
-    return format(value, fmt) if np.isfinite(value) else 'NA'
-
-
-def bin_counts(x, y, width):
-    """Count all paired observations in fixed, zero-anchored age bins."""
-    xy = np.floor(np.column_stack((x, y)) / width).astype(np.int64)
-    _, indices, counts = np.unique(xy, axis=0, return_inverse=True, return_counts=True)
-    return counts[np.ravel(indices)]
-
-
-def paired_scatter(frames, title, stem, args, density):
-    """Plot all observations for density, using identical axes and color limits."""
-    x = frames['random'].observed_AGE.to_numpy(float)
-    ys = [frames[m].predicted_AGE.to_numpy(float) for m in METHODS]
-    lower = min(0., x.min(), *(y.min() for y in ys))
-    upper = max(x.max(), *(y.max() for y in ys))
-    span = max(10., upper - lower)
-    ticks = ticker.MaxNLocator(nbins=6, steps=[1, 2, 2.5, 5, 10]).tick_values(lower, upper)
-    lo, hi = lower - .015 * span, upper + .035 * span
-    ticks = ticks[(ticks >= lo) & (ticks <= hi)]
-    ix = np.arange(len(x))
-    if not density and args.plot_max and len(x) > args.plot_max:
-        ix = np.random.default_rng(args.seed).choice(len(x), args.plot_max, replace=False)
-    if density:
-        counts = [bin_counts(x, y, args.bin_years) for y in ys]
-        peak = int(max(c.max() for c in counts))
-        cmap = colors.ListedColormap(plt.get_cmap('viridis')(np.linspace(.12, .96, 256)))
-        norm = colors.LogNorm(vmin=1, vmax=max(2, peak))
-
-    w, h = (7.30 if density else 6.78), 4.23
-    fig = plt.figure(figsize=(w, h))
-    side, base = 2.73, .53
-    lefts = (.64, 3.80)
-    fig.text(.64/w, 3.995/h, str(title), fontsize=8.2, color=MUTED, va='center')
-    fig.add_artist(plt.Line2D([.64/w, 6.53/w], [3.845/h]*2,
-                              transform=fig.transFigure, color=RULE, lw=.8))
-    fig.add_artist(plt.Line2D([5.80/w, 6.04/w], [3.995/h]*2,
-                              transform=fig.transFigure, color=INK, ls=(0, (4, 3)), lw=.9))
-    fig.text(6.10/w, 3.995/h, '1:1 line', fontsize=7.6, va='center', color=MUTED)
-
-    for i, method in enumerate(METHODS):
-        left = lefts[i]
-        ax = fig.add_axes([left/w, base/h, side/w, side/h])
-        y = ys[i]
-        stat = scores(x, y)
-        fig.text(left/w, 3.635/h, f'({chr(97+i)})  {LABELS[method]}',
-                 fontsize=10.2, va='center')
-        summary = (f'R\u00b2 {number(stat["R2"], ".3f")}    '
-                   f'RMSE {number(stat["RMSE"], ".1f")} yr    MAE {number(stat["MAE"], ".1f")} yr')
-        fig.text(left/w, 3.402/h, summary, fontsize=7.8, color=MUTED, va='center')
-        ax.set(xlim=(lo, hi), ylim=(lo, hi), aspect='equal',
-               xlabel='Observed forest age (years)', xticks=ticks, yticks=ticks)
-        if i == 0:
-            ax.set_ylabel('Predicted forest age (years)')
-        ax.grid(color=RULE, lw=.48, alpha=.75)
-        size = float(np.clip(230 / np.sqrt(len(ix)), 1.65, 12))
-        if density:
-            z = counts[i]
-            order = np.argsort(z, kind='stable')
-            ax.scatter(x[order], y[order], s=size, c=z[order], cmap=cmap, norm=norm,
-                       linewidths=0, rasterized=True, zorder=2)
-        else:
-            ax.scatter(x[ix], y[ix], color=TEAL, s=size, linewidths=0,
-                       alpha=float(np.clip(18/np.sqrt(len(ix)), .12, .67)), rasterized=True)
-        ax.plot([lo, hi], [lo, hi], color=INK, ls=(0, (4, 3)), lw=.9, zorder=3)
-    if density:
-        cax = fig.add_axes([6.73/w, base/h, .098/w, side/h])
-        if peak == 1:
-            cax.set_facecolor(cmap(0.))
-            cax.set(xticks=[], yticks=[.5], yticklabels=['1'])
-            cax.yaxis.tick_right()
-        else:
-            values = np.unique(np.rint(np.geomspace(1, peak, min(5, peak))).astype(int))
-            bar = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax)
-            bar.set_ticks(values, labels=[f'{v:,}' for v in values])
-            bar.ax.minorticks_off()
-            bar.outline.set_visible(False)
-            bar.ax.tick_params(length=2, pad=2, labelsize=7.2)
-        fig.text(6.91/w, 3.55/h, 'Plots per\nbin', ha='center', va='center', fontsize=7.4)
-        width = f'{args.bin_years:g}'
-        fig.text(6.91/w, 3.35/h, f'{width}\u00d7{width} yr', ha='center', fontsize=6.8, color=MUTED)
-    save_figure(fig, stem, args.dpi)
-
-
-def importance_chart(table, stem, dpi):
-    part = table.loc[table.selected].sort_values('total_gain', ascending=True)
-    rid = part.REGION_ID.iloc[0]
-    h = max(2.6, .235 * len(part) + 1.13)
-    fig = plt.figure(figsize=(4.20, h))
-    ax = fig.add_axes([.71/4.2, .47/h, 3.24/4.2, (h-.99)/h])
-    fig.text(.71/4.2, 1-.27/h, f'{rid}   |   Final model', fontsize=10, weight='bold')
-    pct = part.relative_gain_pct.to_numpy(float)
-    if np.isfinite(pct).any():
-        highest = pct.max()
-        ax.barh(part.feature, pct, height=.64, color=TEAL, zorder=2)
-        ax.set_xlim(0, highest*1.23)
-        for i, v in enumerate(pct):
-            label = '<0.1' if 0 < v < .05 else f'{v:.1f}'
-            ax.text(v + highest*.017, i, label, fontsize=7.3, va='center')
-        ax.xaxis.set_major_locator(ticker.MaxNLocator(5))
-        ax.tick_params(axis='y', length=0, labelsize=8.0)
-        ax.grid(axis='x', color=RULE, lw=.48)
-        ax.set_xlabel('Share of total split gain (%)')
-        ax.margins(y=.04)
-    else:
-        ax.axis('off')
-        ax.text(.5, .5, 'No positive split gain', ha='center', va='center', transform=ax.transAxes)
-    save_figure(fig, stem, dpi)
 
 
 def check_frames(frames, chosen, folds, source_ids=None):
@@ -712,55 +512,6 @@ def check_frames(frames, chosen, folds, source_ids=None):
         frames[method] = frame
 
 
-def write_report(frames, chosen, models, args):
-    out = args.output / 'evaluation'
-    figures = args.output / 'figures'
-    settings, importance = [], []
-    for info, table in models:
-        settings.append({k: info[k] for k in ('REGION_ID', 'MODEL_LEVEL', 'MODEL_BIOME',
-                         'training_samples', 'N_ASSIGNED', 'inner_search_RMSE')} |
-                        info['best_params'] | {'n_features': len(info['features']),
-                                                'features': ';'.join(info['features'])})
-        importance.append(table)
-    csv_save(pd.DataFrame(settings), out / 'final_model_settings.csv')
-    csv_save(pd.concat(importance, ignore_index=True), out / 'final_model_importance.csv')
-
-    overall = 'GLOBAL' if len(chosen) == 155 else 'SELECTED_REGIONS'
-    rows = []
-    for method, frame in frames.items():
-        def metric(part, scope, group):
-            return dict(method=method, cv_mode=args.cv_mode, scope=scope, group=group,
-                        **scores(part.observed_AGE, part.predicted_AGE))
-        summary = metric(frame, 'overall', overall)
-        rows.append(summary)
-        for col in ('REGION_ID', 'MODEL_BIOME'):
-            rows.extend(metric(part, col, key) for key, part in frame.groupby(col))
-        log(f'{LABELS[method]}  R2={number(summary["R2"], ".3f")}  '
-            f'RMSE={number(summary["RMSE"])} yr  MAE={number(summary["MAE"])} yr')
-    csv_save(pd.DataFrame(rows), out / 'cv_metrics.csv')
-
-    def plot_pair(data, title, stem):
-        paired_scatter(data, title, figures / 'density' / stem, args, True)
-
-    if len(chosen) > 1:
-        title = 'All regions' if overall == 'GLOBAL' else 'Selected regions'
-        plot_pair(frames, title, overall)
-    if args.figures == 'all' or len(chosen) == 1:
-        for info, table in models:
-            rid = info['REGION_ID']
-            subset = {key: f.loc[f.REGION_ID.eq(rid)] for key, f in frames.items()}
-            plot_pair(subset, rid, rid)
-            importance_chart(table, figures / 'importance' / rid, args.dpi)
-    json_save(dict(cv_mode=args.cv_mode, folds=args.folds, regions=len(chosen),
-                   source_run=str(args.from_run or args.output), dpi=args.dpi,
-                   bin_width_years=args.bin_years, scatter_draw_limit=args.plot_max,
-                   density='Raw plot count per square bin, common log color scale within each pair',
-                   importance='Final fitted Booster total_gain normalized within model',
-                   scoring='One out-of-fold prediction per assigned plot per method',
-                   bias='Predicted minus observed, in years'),
-              out / 'report_metadata.json')
-
-
 def select_regions(registry, ids):
     if not ids:
         return registry
@@ -770,195 +521,172 @@ def select_regions(registry, ids):
     return registry.loc[registry.REGION_ID.isin(ids)].copy()
 
 
-def report_from_run(args):
-    """Use archived OOF predictions and final Boosters without retraining."""
-    src = args.from_run
-    config = load_json(src / CONFIG)
-    if config.get('version') not in (LEGACY, VERSION):
-        raise ValueError('Unsupported run_config.json version')
-    if args.output == src or src in args.output.parents:
-        raise ValueError('Use a separate output directory for the new report')
-    opts = config['arguments']
-    args.cv_mode = opts.get('cv_mode', 'fixed')
-    args.folds = int(opts['folds'])
-    args.seed = int(opts['seed'])
-    signature = digest(config)
-    registry = pd.read_csv(src / REGISTRY, encoding='utf-8-sig', keep_default_na=False,
-                           dtype={'REGION_NAME': str})
-    available = select_regions(registry, set(opts.get('regions') or []))
-    chosen = select_regions(available, args.regions)
-    frames = {}
-    for method in METHODS:
-        path = src / 'evaluation' / f'{method}_OOF_predictions.csv'
-        frame = pd.read_csv(path, encoding='utf-8-sig')
-        frames[method] = frame.loc[frame.REGION_ID.isin(chosen.REGION_ID)].copy()
-    check_frames(frames, chosen, args.folds)
-    models = []
-    for row in chosen.itertuples(index=False):
-        info, booster = verified_model(src / row.REGION_ID, signature, row)
-        models.append((info, importance_table(info, booster, config['features'])))
-    set_output(args, 'report_config.json',
-               dict(source=str(src), signature=signature, regions=chosen.REGION_ID.tolist()))
-    announce(args, len(chosen))
-    write_report(frames, chosen, models, args)
-
-
-# Run management and command line
-
-
-def set_output(args, filename, config):
-    folder = args.output
-    path = folder / filename
-    folder.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        if load_json(path) != config:
-            raise ValueError(f'Incompatible settings in {folder}. '
-                             'Archive the previous run or choose another --output.')
-    elif any(folder.iterdir()):
-        raise ValueError(f'Unrecognized output directory: {folder}. Use an empty folder.')
-    json_save(config, path)
-
-
 def run_config(args, features):
-    """Record all inputs that can affect the fitted models or the fold predictions."""
-    keys = ('seed', 'folds', 'inner_folds', 'trials', 'rfe_step', 'min_features',
-            'min_samples', 'threads', 'device', 'cv_mode')
+    keys = ('seed', 'inner_folds', 'trials', 'rfe_step', 'min_features',
+            'min_samples', 'threads', 'device')
     options = {key: getattr(args, key) for key in keys}
-    options['regions'] = sorted(args.regions) if args.regions else None
+    options.update(folds=FOLDS, regions=sorted(args.regions) if args.regions else None)
     packages = dict(python=sys.version.split()[0], numpy=np.__version__, pandas=pd.__version__,
                     sklearn=sklearn.__version__, xgboost=xgb.__version__)
-    return dict(version=VERSION, input=file_identity(args.input), region_map=file_identity(args.region_map),
-                features=features, search_space=SEARCH_SPACE, packages=packages, arguments=options)
+    return dict(version=VERSION, input=file_identity(args.input),
+                region_map=file_identity(args.region_map), features=features,
+                search_space=SEARCH_SPACE, packages=packages, arguments=options)
 
 
-def announce(args, count):
-    label = 'Fixed settings' if args.cv_mode == 'fixed' else 'Nested selection'
-    unit = 'model' if count == 1 else 'models'
-    message = f'{count} {unit} | {label} | {args.folds}-fold random and spatial CV'
-    if not args.from_run:
-        message += f' | {args.trials} candidates x {args.inner_folds} inner folds'
-    log(message)
+def prepare_run(args, features):
+    """Keep a compatible saved configuration intact so model signatures stay valid."""
+    proposed = run_config(args, features)
+    args.output.mkdir(parents=True, exist_ok=True)
+    path = args.output / CONFIG
+    if path.is_file():
+        if not args.resume:
+            raise ValueError(f'Existing run: {args.output}. Continue with --resume.')
+        saved = load_json(path)
+        fields = ('input', 'region_map', 'features', 'search_space', 'packages')
+        compatible = (saved.get('version') in (VERSION, 'regional-age-v5')
+                      and all(saved.get(k) == proposed[k] for k in fields)
+                      and all(saved.get('arguments', {}).get(k) == v
+                              for k, v in proposed['arguments'].items()))
+        if not compatible:
+            raise ValueError('Saved data or training settings differ. Use the original options '
+                             'with --resume, or choose another --output.')
+        return saved
+    if any(args.output.iterdir()):
+        raise ValueError(f'Unrecognized output directory without {CONFIG}: {args.output}')
+    json_save(proposed, path)
+    return proposed
+
+
+def write_tables(frames, chosen, models, model_metrics, diagnostics, args, config):
+    out = args.output / 'evaluation'
+    settings, importance = [], []
+    for info, table in models:
+        settings.append({k: info[k] for k in ('REGION_ID', 'MODEL_LEVEL', 'MODEL_BIOME',
+                         'training_samples', 'N_ASSIGNED', 'inner_search_RMSE')} |
+                        info['best_params'] | {'n_features': len(info['features']),
+                                              'features': ';'.join(info['features'])})
+        importance.append(table)
+    csv_save(pd.DataFrame(settings), out / 'final_model_settings.csv')
+    csv_save(pd.concat(importance, ignore_index=True), out / 'final_model_importance.csv')
+    rows = list(model_metrics)
+    overall = 'GLOBAL' if len(chosen) == 155 else 'SELECTED_REGIONS'
+    for method, frame in frames.items():
+        csv_save(frame, out / f'{method}_OOF_predictions.csv')
+        summary = dict(method=method, scope='overall', group=overall,
+                       **scores(frame.observed_AGE, frame.predicted_AGE))
+        rows.append(summary)
+        for col, scope in [('REGION_ID', 'ASSIGNED_REGION'), ('MODEL_BIOME', 'MODEL_BIOME')]:
+            for key, part in frame.groupby(col):
+                rows.append(dict(method=method, scope=scope, group=key,
+                                 **scores(part.observed_AGE, part.predicted_AGE)))
+        log(f'{LABELS[method]} | unique assigned N={summary["N"]:,} | '
+            f'R2={summary["R2"]:.3f} | RMSE={summary["RMSE"]:.2f} | MAE={summary["MAE"]:.2f}')
+    csv_save(pd.DataFrame(rows), out / 'cv_metrics.csv')
+    csv_save(pd.concat(diagnostics, ignore_index=True), out / 'fold_diagnostics.csv')
+    return dict(evaluation_version=EVALUATION_VERSION, complete=True, signature=digest(config),
+                folds=FOLDS, regions=chosen.REGION_ID.tolist())
 
 
 def train(args, features):
-    """Fit one mapping model per region and evaluate the two fold partitions."""
     samples, registry = read_data(args, features)
     select_regions(registry, args.regions)
     chosen = region_pools(samples, registry, args)
+    log(f'Models={len(chosen)} | training-pool records per method={chosen.MODEL_TRAIN_N.sum():,} | '
+        f'unique assigned records={chosen.N_ASSIGNED.sum():,}')
     if args.check_only:
-        log(f'Input checks passed: {len(chosen)} regions.')
+        log('Input and region counts passed.')
         return
-    config = run_config(args, features)
+    config = prepare_run(args, features)
     signature = digest(config)
-    set_output(args, CONFIG, config)
     csv_save(registry[REGISTRY_COLUMNS], args.output / REGISTRY)
-    announce(args, len(chosen))
-    parts, models, diagnostics, status = {m: [] for m in METHODS}, [], [], []
-    for i, row in enumerate(chosen.itertuples(index=False), 1):
+    out = args.output / 'evaluation'
+    json_save(dict(evaluation_version=EVALUATION_VERSION, complete=False,
+                   signature=signature, folds=FOLDS, regions=chosen.REGION_ID.tolist()),
+              out / 'report_metadata.json')
+    log(f'{args.trials} candidates x {args.inner_folds} inner folds | '
+        f'{FOLDS}-fold random and K-means evaluation of every training-pool row')
+    parts, models, diagnostics, model_metrics = {m: [] for m in METHODS}, [], [], []
+    status = chosen[['REGION_ID']].reset_index(drop=True).copy()
+    status['FIT_STATUS'], status['ERROR'] = 'PENDING', ''
+    csv_save(status, args.output / STATUS)
+    for i, row in enumerate(chosen.itertuples(index=False)):
         rid = row.REGION_ID
         seed = args.seed + zlib.crc32(rid.encode('utf-8')) % 100000
         mask = (samples.MODEL_BIOME.eq(row.MODEL_BIOME) if row.MODEL_LEVEL == 'BIOME'
                 else samples.REGION_ID.eq(rid))
         pool = samples.loc[mask].reset_index(drop=True)
-        log(f'[{i}/{len(chosen)}] {rid}')
+        log(f'[{i+1}/{len(chosen)}] {rid} | training/CV={len(pool):,} | assigned={row.N_ASSIGNED:,}')
         try:
             info, booster = final_model(pool, row, features, args, signature, seed)
-            tables, diag = evaluate(pool, info, features, args, seed)
             models.append((info, importance_table(info, booster, features)))
-            for method in METHODS:
-                parts[method].append(tables[method])
+            del booster
+            tables, diag = evaluate(pool, info, args, seed)
+            for method, full in tables.items():
+                csv_save(full, out / 'regions' / rid / f'{method}.csv')
+                model_metrics.append(dict(method=method, scope='REGION_ID', group=rid,
+                                          **scores(full.observed_AGE, full.predicted_AGE)))
+                assigned = full.loc[full.REGION_ID.eq(rid)].drop(columns='MODEL_REGION_ID').copy()
+                parts[method].append(assigned)
             diagnostics.append(diag)
-            status.append(dict(REGION_ID=rid, FIT_STATUS='OK'))
-        except Exception as exc:
-            status.append(dict(REGION_ID=rid, FIT_STATUS='FAILED', ERROR=str(exc)))
-            raise RuntimeError(f'{rid}: {exc}') from exc
+            status.loc[i, 'FIT_STATUS'] = 'OK'
+            del pool, tables, full
+        except BaseException as exc:
+            status.loc[i, ['FIT_STATUS', 'ERROR']] = ['FAILED', str(exc)]
+            raise
         finally:
-            csv_save(pd.DataFrame(status), args.output / STATUS)
+            csv_save(status, args.output / STATUS)
+            gc.collect()
     frames = {m: pd.concat(parts[m], ignore_index=True) for m in METHODS}
     expected = set(samples.loc[samples.REGION_ID.isin(chosen.REGION_ID), 'SOURCE_ROW'])
-    check_frames(frames, chosen, args.folds, expected)
-    out = args.output / 'evaluation'
-    for m in METHODS:
-        csv_save(frames[m], out / f'{m}_OOF_predictions.csv')
-    csv_save(pd.concat(diagnostics, ignore_index=True), out / 'fold_diagnostics.csv')
+    check_frames(frames, chosen, FOLDS, expected)
+    metadata = write_tables(frames, chosen, models, model_metrics, diagnostics, args, config)
     if len(chosen) == 155:
         saved, used = check_mapping_export(args.output, args.region_map)
         export_raster_paths(args.output, saved, used)
-    write_report(frames, chosen, models, args)
-
-
-def build_parser():
-    p = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    p.add_argument('--input', type=Path, default=TRAIN_CSV)
-    p.add_argument('--region-map', type=Path, default=MAP_REGIONS)
-    p.add_argument('--output', type=Path, help=f'Full training and map export default: {MAP_MODELS}')
-    mode = p.add_mutually_exclusive_group()
-    mode.add_argument('--export-for-map', type=Path, metavar='RUN',
-                      help='Export completed models to the map directory without retraining')
-    mode.add_argument('--check-export', type=Path, metavar='RUN',
-                      help='Verify an existing 155-model directory and exit')
-    mode.add_argument('--from-run', type=Path, help='Replot a complete v4 or v5 run without training')
-    mode.add_argument('--check-only', action='store_true', help='Check inputs and region sample counts')
-    add_training_options(p)
-    p.add_argument('--exclude-features', default='', help='Example: TWI,TRI')
-    p.add_argument('--regions', default='', help='Comma-separated IDs, e.g. REG_001,REG_005')
-    p.add_argument('--resume', action='store_true')
-    p.add_argument('--plot-max', type=int, default=0,
-                   help='Retained for command compatibility; density figures use all plots.')
-    p.add_argument('--bin-years', type=float, default=5., help='Width on both axes of density bins')
-    p.add_argument('--dpi', type=int, default=450, help='PNG resolution')
-    p.add_argument('--figures', choices=['all', 'summary'], default='all',
-                   help='Summary skips regional figures in multi-region runs')
-    return p
+    json_save(metadata, out / 'report_metadata.json')
+    log(f'Training and evaluation saved: {args.output}')
 
 
 def main():
-    p = build_parser()
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    p.add_argument('--input', type=Path, default=TRAIN_CSV)
+    p.add_argument('--region-map', type=Path, default=MAP_REGIONS)
+    p.add_argument('--output', type=Path)
+    p.add_argument('--regions', default='', help='Optional region IDs separated by commas')
+    p.add_argument('--exclude-features', default='')
+    p.add_argument('--resume', action='store_true')
+    p.add_argument('--check-only', action='store_true')
+    p.add_argument('--trials', type=int, default=20)
+    p.add_argument('--inner-folds', type=int, default=3)
+    p.add_argument('--rfe-step', type=int, default=2)
+    p.add_argument('--min-features', type=int, default=5)
+    p.add_argument('--min-samples', type=int, default=200)
+    p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
+    p.add_argument('--threads', type=int, default=12)
     args = p.parse_args()
-    args.regions = {x.strip() for x in args.regions.split(',') if x.strip()} or None
-    args.region_map = args.region_map.expanduser().resolve()
-    if args.check_export or args.export_for_map:
-        if args.regions:
-            p.error('Mapping requires the full set of 155 regions')
-        if args.check_export:
-            check_mapping_export(args.check_export.expanduser().resolve(), args.region_map)
-        else:
-            target = (args.output or MAP_MODELS).expanduser().resolve()
-            export_for_map(args.export_for_map.expanduser().resolve(), target, args.region_map)
-            log(f'Mapping models: {target}')
-        return
-    if (not 72 <= args.dpi <= 1200 or args.plot_max < 0
-            or not np.isfinite(args.bin_years) or args.bin_years <= 0):
-        p.error('Require 72..1200 dpi, nonnegative plot-max and positive bin-years')
-    if args.from_run:
-        args.from_run = args.from_run.expanduser().resolve()
-        default = args.from_run.with_name(args.from_run.name + '_report')
-    elif args.regions and args.regions != set(REGION_IDS):
-        default = ECO / 'XGB' / ('all_xgb_pilot_' + args.cv_mode)
-    else:
-        default = MAP_MODELS
+    args.regions = {v.strip() for v in args.regions.split(',') if v.strip()} or None
+    if args.regions and not args.regions <= set(REGION_IDS):
+        p.error('Unknown region IDs')
+    if (args.inner_folds < 2 or not 0 <= args.seed < 2**32-200000
+            or min(args.trials, args.rfe_step, args.min_features, args.min_samples, args.threads) < 1
+            or args.trials > int(np.prod([len(v) for v in SEARCH_SPACE.values()]))):
+        p.error('Invalid seed, threads, sample size, trials or selection settings')
+    excluded = {v.strip() for v in args.exclude_features.split(',') if v.strip()}
+    if excluded - set(FEATURES):
+        p.error(f'Unknown predictors: {sorted(excluded-set(FEATURES))}')
+    features = [f for f in FEATURES if f not in excluded]
+    if not features:
+        p.error('Keep at least one predictor')
+    pilot = args.regions is not None and args.regions != set(REGION_IDS)
+    default = ECO / 'XGB/all_xgb_pilot_fixed' if pilot else MAP_MODELS
     args.output = (args.output or default).expanduser().resolve()
-    if args.output == MAP_MODELS.resolve() and (args.from_run or
-            (args.regions and args.regions != set(REGION_IDS))):
-        p.error('Keep pilot runs and reports separate from the 155 mapping models')
-    if args.from_run:
-        report_from_run(args)
-    else:
-        if (min(args.folds, args.inner_folds) < 2 or args.threads < 1 or args.seed < 0
-                or min(args.trials, args.rfe_step, args.min_features, args.min_samples) < 1
-                or args.trials > int(np.prod([len(v) for v in SEARCH_SPACE.values()]))):
-            p.error('Invalid seed, threads, fold count, sample size, trials or RFECV settings')
-        excluded = {x.strip() for x in args.exclude_features.split(',') if x.strip()}
-        if excluded - set(FEATURES):
-            p.error(f'Unknown excluded predictors: {sorted(excluded - set(FEATURES))}')
-        features = [f for f in FEATURES if f not in excluded]
-        if not features:
-            p.error('Keep at least one predictor')
-        args.input = args.input.expanduser().resolve()
-        train(args, features)
-    if not args.check_only:
-        log(f'Saved: {args.output}')
+    if pilot and args.output == MAP_MODELS.resolve():
+        p.error('A pilot must use a separate output directory')
+    args.input = args.input.expanduser().resolve()
+    args.region_map = args.region_map.expanduser().resolve()
+    train(args, features)
 
 
 if __name__ == '__main__':
