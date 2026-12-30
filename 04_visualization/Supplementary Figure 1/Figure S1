@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""Compare age rasters on the Hansen grid. Bias = predicted - Hansen (years).
+
+Dependencies: numpy, rasterio, matplotlib, Pillow.
+Each directory should contain one mosaic of non-overlapping north-up GeoTIFFs.
+All valid paired pixels contribute to the statistics (no random sampling).
+Colors show log-scaled pixel counts per one-year pair, with dense pairs on top.
+
+Hansen GeoTIFFs may contain multiple bands. The program identifies a uniquely
+named years-since-loss/age band when metadata is present; otherwise it uses
+band 1 with a visible warning. Check printed band names or pass --hansen-band N.
+
+Usage:
+  python -u compare_model.py --check-only
+  python -u compare_model.py --hansen-band 1 --workers 4
+
+"""
+import argparse
+import math
+import os
+import re
+from collections import Counter
+from collections import OrderedDict, deque
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+from multiprocessing import get_context
+from pathlib import Path
+from time import monotonic
+
+import numpy as np
+import rasterio as rio
+from rasterio.warp import transform
+from rasterio.windows import Window
+
+ROOT = Path("/data/global_carbon_sink/tianbao_age_mapping2020")
+HANSEN = ROOT / "hansen_age/tiles"
+MODEL = ROOT / "Ecoregions/mapping/Age_2020_30m_XGB/all_xgb/tiles"
+OUTPUT = ROOT / "hansen_age/compare_model"
+STEM = "Hansen_vs_XGB_density"
+STRIDE = 301  # The model stores whole years 1..300, with zero reserved for NoData.
+
+
+def arguments():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--hansen", type=Path, default=HANSEN)
+    p.add_argument("--model", type=Path, default=MODEL)
+    p.add_argument("--output", type=Path, default=OUTPUT)
+    p.add_argument("--workers", type=int, default=4, help="Parallel Hansen tiles")
+    p.add_argument("--block-size", type=int, default=1024)
+    p.add_argument("--hansen-band", type=int, default=None,
+                   help="Explicit 1-based Hansen age-band index. Default: auto-detect by band name; fallback to 1 with warning.")
+    p.add_argument("--strict-hansen-band", action="store_true",
+                   help="Fail rather than use band 1 when multiband Hansen descriptions are ambiguous.")
+    p.add_argument("--include-hansen-zero", action="store_true",
+                   help="Include unmasked zero-year ages in Hansen")
+    p.add_argument("--hansen-nodata", type=float, action="append", default=[],
+                   help="Additional raw Hansen NoData code, repeatable")
+    p.add_argument("--hansen-max", type=float, help="Optional maximum valid Hansen age in years")
+    p.add_argument("--check-only", action="store_true", help="Inspect raster headers only")
+    a = p.parse_args()
+    if not (1 <= a.workers <= 128 and 16 <= a.block_size <= 4096):
+        p.error("Use 1..128 workers and a block size of 16..4096.")
+    if a.hansen_band is not None and a.hansen_band < 1:
+        p.error("--hansen-band must be a positive, 1-based band number.")
+    if a.hansen_max is not None and not (0 < a.hansen_max < math.inf):
+        p.error("--hansen-max must be positive and finite.")
+    for key in ("hansen", "model", "output"):
+        setattr(a, key, getattr(a, key).expanduser().resolve())
+    if len({a.hansen, a.model, a.output}) != 3:
+        p.error("Use separate directories for the two inputs and the figures.")
+    return a
+
+
+@dataclass(frozen=True)
+class Tile:
+    path: Path
+    left: float
+    bottom: float
+    right: float
+    top: float
+    dx: float
+    dy: float
+    band: int
+
+
+def _band_name(ds, i):
+    """Use only per-band metadata (never infer from the common filename)."""
+    tags = ds.tags(i)
+    parts = [ds.descriptions[i - 1] or ""]
+    for key in ("DESCRIPTION", "description", "long_name", "LONG_NAME",
+                "name", "NAME", "band_name", "BAND_NAME", "BandName"):
+        if key in tags:
+            parts.append(str(tags[key]))
+    return " ".join(p for p in parts if p).strip()
+
+
+def choose_hansen_band(ds, explicit, strict=False):
+    """Return (band, selection method), with explicit override taking priority."""
+    if explicit is not None:
+        if explicit not in ds.indexes:
+            raise ValueError(f"Requested Hansen band {explicit}, but {ds.name} has {ds.count} band(s).")
+        return explicit, "explicit"
+    if ds.count == 1:
+        return 1, "single-band"
+    candidates = []
+    for i in ds.indexes:
+        name = _band_name(ds, i).lower()
+        key = re.sub(r"[^a-z0-9]+", "", name)
+        positive = any(s in key for s in ("yearssinceloss", "yearssincedisturbance",
+                     "yearssinceforestloss", "agesinceloss", "forestage",
+                     "recoveryage", "regrowthage", "age2020", "agesincelastloss",
+                     "yearssincelastdisturbance", "standage", "agemean", "ageyears"))
+        positive = positive or key in ("age", "ageyr", "ageyears", "standage", "agemean")
+        bad = any(s in key for s in ("lossyear", "lossdate", "mask", "quality",
+                  "treecover", "canopyheight", "biomass", "agb", "rgb", "alpha"))
+        if positive and not bad:
+            candidates.append(i)
+    if len(candidates) == 1:
+        return candidates[0], "named-age-band"
+    if strict or len(candidates) > 1:
+        names = {i: _band_name(ds, i) for i in ds.indexes}
+        raise ValueError(f"Cannot uniquely identify Hansen age band in {ds.name}: "
+                         f"{names}. Pass --hansen-band N after checking the data.")
+    interpretations = [str(x).lower().split(".")[-1] for x in ds.colorinterp]
+    if len(interpretations) >= 3 and interpretations[:3] == ["red", "green", "blue"]:
+        raise ValueError(f"{ds.name}: looks like RGB imagery, not numeric age data. "
+                         "Supply a physical Hansen age raster.")
+    return 1, "fallback-first-band"
+
+
+def inventory(folder, name, band=None, strict=False):
+    if not folder.is_dir():
+        raise FileNotFoundError(f"Missing directory: {folder}")
+    paths = sorted(f for f in folder.iterdir() if f.is_file()
+                   and f.suffix.lower() in (".tif", ".tiff") and not f.name.startswith("."))
+    if not paths:
+        raise ValueError(f"No GeoTIFF tiles in {folder}")
+    print(f"{name}: indexing {len(paths):,} files", flush=True)
+    tiles, crs, formats = [], None, set()
+    choices, band_counts = Counter(), Counter()
+    for n, path in enumerate(paths):
+        with rio.open(path) as ds:
+            if name == "Hansen":
+                b, how = choose_hansen_band(ds, band, strict)
+            else:
+                if ds.count != 1:
+                    raise ValueError(f"{path}: model must have one physical AGE band, "
+                                     f"but found {ds.count}. Check --model.")
+                b, how = 1, "single-band"
+            if not ds.crs:
+                raise ValueError(f"Missing CRS: {path}")
+            if crs is None:
+                crs = ds.crs
+            if crs != ds.crs:
+                raise ValueError(f"Mixed CRS within {name}: {path}")
+            t = ds.transform
+            if t.a <= 0 or t.e >= 0 or t.b != 0 or t.d != 0:
+                raise ValueError(f"Expected north-up grid: {path}")
+            if not np.isfinite([*ds.bounds, ds.scales[b-1], ds.offsets[b-1]]).all() or ds.scales[b-1] == 0:
+                raise ValueError(f"Invalid grid, scale or offset: {path}")
+            formats.add((ds.dtypes[b-1], str(ds.nodatavals[b-1]), t.a, -t.e,
+                         ds.scales[b-1], ds.offsets[b-1]))
+            band_counts[ds.count] += 1
+            choices[(b, how)] += 1
+            tiles.append(Tile(path, *ds.bounds, t.a, -t.e, b))
+            if name == "Hansen" and n < 3:
+                names = {i: _band_name(ds, i) or "(unnamed)" for i in ds.indexes}
+                print(f"[HANSEN BAND] {path.name}: total={ds.count}; "
+                      f"descriptions={names}; using band {b} ({how})", flush=True)
+    active = []
+    for t in sorted(tiles, key=lambda a: a.left):
+        active = [u for u in active if u.right > t.left + 1e-6 * min(u.dx, t.dx)]
+        for u in active:
+            if min(t.top, u.top) - max(t.bottom, u.bottom) > 1e-6 * min(u.dy, t.dy):
+                raise ValueError(f"Overlapping {name} tiles: {t.path.name} and {u.path.name}")
+        active.append(t)
+    print(f"{name}: CRS={crs}; bands-per-file={dict(band_counts)}", flush=True)
+    if name == "Hansen":
+        summary = ", ".join(f"band {b} ({how}) in {cnt} tiles"
+                            for (b, how), cnt in sorted(choices.items()))
+        print(f"[HANSEN SELECTED] {summary}", flush=True)
+        if any(how == "fallback-first-band" for _, how in choices):
+            print("[WARNING] Unnamed multi-band Hansen file(s): assuming band 1 is "
+                  "years since loss. Verify metadata/values before trusting the figure. "
+                  "If age is in another band, rerun with --hansen-band N.", flush=True)
+    print(f"{name}: (dtype, NoData, dx, dy, scale, offset)={list(formats)[:5]}", flush=True)
+    return tiles, crs
+
+
+def read_age(ds, band, win, extra=()):
+    raw = ds.read(band, window=win, masked=True)
+    z = raw.data.astype(np.float64, copy=True)
+    # A separate validity mask may otherwise take precedence over a NoData code.
+    nodata = ds.nodatavals[band-1]
+    if nodata is not None and np.isfinite(nodata):
+        z[raw.data == nodata] = np.nan
+    for code in extra:
+        z[raw.data == code] = np.nan
+    if raw.mask is not np.ma.nomask:
+        z[raw.mask] = np.nan
+    z *= ds.scales[band-1]
+    z += ds.offsets[band-1]
+    return z
+
+
+class Summary:
+    """Combine centered moments and one-year frequency tables in bounded memory."""
+    def __init__(self):
+        self.n = 0
+        self.mx = self.my = self.xx = self.yy = self.xy = 0.0
+        self.counts = np.zeros(0, dtype=np.int64)
+
+    def merge(self, other):
+        if not other.n:
+            return
+        total = self.n + other.n
+        dx, dy = other.mx - self.mx, other.my - self.my
+        w = self.n * other.n / total
+        self.xx += other.xx + w * dx * dx
+        self.yy += other.yy + w * dy * dy
+        self.xy += other.xy + w * dx * dy
+        self.mx += dx * other.n / total
+        self.my += dy * other.n / total
+        self.n = total
+        if other.counts.size > self.counts.size:
+            self.counts = np.pad(self.counts, (0, other.counts.size - self.counts.size))
+        self.counts[:other.counts.size] += other.counts
+
+    def add(self, x, y):
+        keep = np.isfinite(y) & (y >= 1) & (y <= 300)
+        if not keep.any():
+            return
+        x, y = x[keep], y[keep]
+        if x.max() > 1000:
+            raise ValueError("Hansen age exceeds 1000 years. Check scaling and --hansen-nodata or --hansen-max.")
+        part = Summary()
+        part.n = x.size
+        part.mx, part.my = float(x.mean()), float(y.mean())
+        u, v = x - part.mx, y - part.my
+        part.xx = float(np.einsum("i,i->", u, u))
+        part.yy = float(np.einsum("i,i->", v, v))
+        part.xy = float(np.einsum("i,i->", u, v))
+        # Rounding affects only marker positions, never the statistical moments.
+        ids = np.floor(x + 0.5).astype(np.int64) * STRIDE + np.floor(y + 0.5).astype(np.int64)
+        part.counts = np.bincount(ids)
+        self.merge(part)
+
+    def metrics(self):
+        if self.n == 0:
+            raise ValueError("No valid paired pixels. Check projections, source coverage, masks and age codes.")
+        if self.counts.sum() != self.n:
+            raise RuntimeError("The pair count and density table disagree.")
+        r = self.xy / math.sqrt(self.xx * self.yy) if self.xx > 0 and self.yy > 0 else math.nan
+        return float(np.clip(r, -1, 1)), self.my - self.mx
+
+
+def lookup(boxes, x0, y0, x1, y1):
+    l, b, r, t = boxes
+    return np.flatnonzero((l <= x1) & (r > x0) & (b < y1) & (t >= y0))
+
+
+def sample_cells(ds, rows, cols):
+    # Avoid huge reads when grids differ greatly in resolution or cross a seam.
+    def take(rr, cc):
+        y0, x0 = int(rr.min()), int(cc.min())
+        win = Window(x0, y0, int(cc.max()) - x0 + 1, int(rr.max()) - y0 + 1)
+        return read_age(ds, 1, win)[rr-y0, cc-x0]
+
+    if (int(np.ptp(rows))+1) * (int(np.ptp(cols))+1) <= 4194304:
+        return take(rows, cols)
+    keys = (rows // 512) * ((ds.width + 511) // 512) + cols // 512
+    order = np.argsort(keys, kind="stable")
+    result = np.empty(len(rows), dtype=np.float64)
+    for ii in np.split(order, np.flatnonzero(np.diff(keys[order])) + 1):
+        result[ii] = take(rows[ii], cols[ii])
+    return result
+
+
+def setup(args, models, source_crs, model_crs):
+    global A, MODELS, BOXES, SRC_CRS, DST_CRS
+    A, MODELS, SRC_CRS, DST_CRS = args, models, source_crs, model_crs
+    BOXES = np.asarray([(m.left, m.bottom, m.right, m.top) for m in models]).T.copy()
+
+
+def process(tile):
+    result = Summary()
+    opened = OrderedDict()
+
+    def model(i):
+        if i not in opened:
+            if len(opened) >= 12:
+                opened.popitem(last=False)[1].close()
+            opened[i] = rio.open(MODELS[i].path)
+        opened.move_to_end(i)
+        return opened[i]
+
+    try:
+        with rio.Env(GDAL_CACHEMAX=128*1024**2, GDAL_NUM_THREADS="1"), rio.open(tile.path) as ds:
+            step = A.block_size
+            for y0 in range(0, ds.height, step):
+                for x0 in range(0, ds.width, step):
+                    h, w = min(step, ds.height-y0), min(step, ds.width-x0)
+                    win = Window(x0, y0, w, h)
+                    if SRC_CRS == DST_CRS:
+                        ids = lookup(BOXES, *ds.window_bounds(win))
+                        if not ids.size:
+                            continue
+                    a = read_age(ds, tile.band, win, A.hansen_nodata)
+                    valid = np.isfinite(a) & ((a >= 0) if A.include_hansen_zero else (a > 0))
+                    if A.hansen_max is not None:
+                        valid &= a <= A.hansen_max
+                    if not valid.any():
+                        continue
+
+                    # Fast path: read the same physical cells, even across different tile cuts.
+                    aligned = SRC_CRS == DST_CRS
+                    offsets = []
+                    if aligned:
+                        for i in ids:
+                            m = MODELS[i]
+                            dx = (tile.left - m.left) / m.dx
+                            dy = (m.top - tile.top) / m.dy
+                            if (abs(tile.dx / m.dx - 1) * ds.width > 1e-6 or
+                                abs(tile.dy / m.dy - 1) * ds.height > 1e-6 or
+                                abs(dx-round(dx)) > 1e-6 or abs(dy-round(dy)) > 1e-6):
+                                aligned = False
+                                break
+                            offsets.append((i, x0 + round(dx), y0 + round(dy)))
+                    if aligned:
+                        for i, col, row in offsets:
+                            md = model(i)
+                            c0, r0 = max(0, -col), max(0, -row)
+                            c1, r1 = min(w, md.width-col), min(h, md.height-row)
+                            if c1 <= c0 or r1 <= r0:
+                                continue
+                            sel = valid[r0:r1, c0:c1]
+                            if sel.any():
+                                mw = Window(col+c0, row+r0, c1-c0, r1-r0)
+                                result.add(a[r0:r1, c0:c1][sel], read_age(md, 1, mw)[sel])
+                        continue
+
+                    # Other grids: nearest model pixel at each valid Hansen cell center.
+                    rr, cc = np.nonzero(valid)
+                    x = tile.left + (x0 + cc + 0.5) * tile.dx
+                    y = tile.top - (y0 + rr + 0.5) * tile.dy
+                    if SRC_CRS != DST_CRS:
+                        x, y = map(np.asarray, transform(SRC_CRS, DST_CRS, x, y))
+                    finite = np.isfinite(x) & np.isfinite(y)
+                    if not finite.any():
+                        continue
+                    xf, yf = x[finite], y[finite]
+                    ids = lookup(BOXES, xf.min(), yf.min(), xf.max(), yf.max())
+                    used = np.zeros(len(x), bool)
+                    for i in ids:
+                        m = MODELS[i]
+                        k = (x >= m.left) & (x < m.right) & (y > m.bottom) & (y <= m.top) & ~used
+                        if not k.any():
+                            continue
+                        md = model(i)
+                        used[k] = True
+                        cols = np.minimum(np.floor((x[k]-m.left)/m.dx).astype(np.int64), md.width-1)
+                        rows = np.minimum(np.floor((m.top-y[k])/m.dy).astype(np.int64), md.height-1)
+                        result.add(a[rr[k], cc[k]], sample_cells(md, rows, cols))
+    except Exception as exc:
+        raise RuntimeError(f"Failed on {tile.path}: {exc}") from exc
+    finally:
+        for md in opened.values():
+            md.close()
+    return result
+
+def draw(summary, output):
+    """Clean density scatter, frequency-weighted age fit and outside legend.
+
+    All valid paired pixels contribute to the statistics and the regression.
+    Counts in one-year bins are used only for plotting and regression weights.
+    No resampling, smoothing of raster data, or model recomputation occurs.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.patheffects as pe
+    from matplotlib.colors import LogNorm
+    from matplotlib.ticker import MaxNLocator, NullLocator
+    from PIL import Image
+
+    r, bias = summary.metrics()
+    ids = np.flatnonzero(summary.counts)
+    ids = ids[np.argsort(summary.counts[ids], kind="stable")]
+    x, y = np.divmod(ids, STRIDE)
+    freq = summary.counts[ids]
+
+    # Per-year-pair density, plotted on a clean logarithmic color scale.
+    cmap = plt.get_cmap("viridis")
+    peak = max(2, int(freq.max()))
+    norm = LogNorm(vmin=1, vmax=peak)
+    plt.rcParams.update({
+        "font.family": "DejaVu Sans",
+        "font.size": 10,
+        "axes.labelsize": 11,
+        "axes.edgecolor": "#253747",
+        "axes.labelcolor": "#182C39",
+        "axes.linewidth": 0.9,
+        "xtick.color": "#253747",
+        "ytick.color": "#253747",
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "savefig.facecolor": "white",
+        "figure.facecolor": "white",
+    })
+
+    # Reserve a separate top row for statistics and the line legend.
+    # The colorbar has its own axes so it never shrinks the data panel.
+    fig = plt.figure(figsize=(6.45, 4.9), facecolor="white")
+    ax = fig.add_axes([0.135, 0.145, 0.675, 0.665])
+    cax = fig.add_axes([0.865, 0.245, 0.024, 0.490])
+
+    diameter = float(np.clip(290 / max(x.max(), y.max()), 1.65, 6.2))
+    sizes = (diameter * (.72 + .52 * np.asarray(norm(freq)))) ** 2
+    points = ax.scatter(
+        x, y, s=sizes, c=freq, cmap=cmap, norm=norm,
+        edgecolors="none", linewidths=0, alpha=.92,
+        rasterized=True, zorder=2,
+    )
+
+    # Weighted quadratic trend: a cell with N pixels counts N times.
+    # Automatically reduce degree when fewer than 3 Hansen years are present.
+    unique_x = np.unique(x)
+    fit_degree = min(2, len(unique_x) - 1)
+    xx = np.linspace(float(x.min()), float(x.max()), 250)
+    if fit_degree == 0:
+        yy = np.full_like(xx, np.average(y, weights=freq), dtype=float)
+    else:
+        fit = np.polynomial.Polynomial.fit(
+            x.astype(np.float64), y.astype(np.float64),
+            deg=fit_degree, w=np.sqrt(freq.astype(np.float64)),
+        )
+        yy = fit(xx)
+    fit_line, = ax.plot(
+        xx, yy, color="#D85C45", linewidth=2.5,
+        solid_capstyle="round", label="Fitted curve", zorder=6,
+    )
+    # Contrast on both yellow high-density and dark low-density data points.
+    fit_line.set_path_effects([
+        pe.Stroke(linewidth=4.2, foreground="white", alpha=.93),
+        pe.Normal(),
+    ])
+
+    ax.set_xlabel("Hansen age (yr)", labelpad=7)
+    ax.set_ylabel("Predicted age (yr)", labelpad=7)
+    ax.set_xlim(-.035 * max(1, x.max()) if x.min() == 0 else 0,
+                max(1, x.max()) * 1.045)
+    ax.set_ylim(0, max(1, y.max()) * 1.045)
+    for axis in (ax.xaxis, ax.yaxis):
+        axis.set_major_locator(MaxNLocator(nbins=5, integer=True, min_n_ticks=2))
+    ax.tick_params(which="major", direction="out", length=3.6, width=.85, pad=5)
+
+    # Statistics stay at top left; legend stays OUTSIDE the data panel, top right.
+    rstr = f"{r:.3f}" if math.isfinite(r) else "NA"
+    bias = 0.0 if abs(bias) < .005 else bias
+    fig.text(0.135, 0.850, f"$r$ = {rstr}      Bias = {bias:.2f} yr",
+             ha="left", va="center", color="#182C39", fontsize=11.2)
+    fig.legend(
+        handles=[fit_line], labels=["Fitted curve"],
+        loc="center right", bbox_to_anchor=(0.805, 0.850),
+        frameon=False, fontsize=9.8, handlelength=2.5,
+        borderaxespad=0, handletextpad=.7,
+    )
+
+    # Neat major powers-of-ten ONLY; absolutely no minor tick marks.
+    cbar = fig.colorbar(points, cax=cax, orientation="vertical")
+    max_exp = int(math.floor(math.log10(peak)))
+    if max_exp == 0:
+        positions = [1, peak]
+        labels = ["1", str(peak)]
+    else:
+        interval = max(1, math.ceil(max_exp / 4))
+        exponents = list(range(0, max_exp + 1, interval))
+        if exponents[-1] != max_exp:
+            exponents.append(max_exp)
+        positions = [10.0 ** e for e in exponents]
+        labels = [rf"$10^{{{e}}}$" for e in exponents]
+    cbar.set_ticks(positions)
+    cbar.set_ticklabels(labels)
+    cbar.ax.minorticks_off()
+    cbar.ax.yaxis.set_minor_locator(NullLocator())
+    cbar.ax.tick_params(which="major", direction="out", length=3.4,
+                        width=.75, labelsize=8.5, pad=4)
+    cbar.ax.tick_params(which="minor", left=False, right=False, length=0)
+    cbar.set_label("Pixel count", fontsize=10, labelpad=5)
+    cbar.outline.set_linewidth(.65)
+    cbar.outline.set_edgecolor("#64727B")
+
+    output.mkdir(parents=True, exist_ok=True)
+    fig.set_dpi(600)
+    fig.canvas.draw()
+    im = Image.fromarray(np.asarray(fig.canvas.buffer_rgba())).convert("RGB")
+    plt.close(fig)
+    for suffix in ("png", "tif"):
+        dest = output / f"{STEM}.{suffix}"
+        temp = output / f".{STEM}_{os.getpid()}.{suffix}"
+        opts = {"compression": "tiff_lzw"} if suffix == "tif" else {}
+        try:
+            im.save(temp, dpi=(600, 600), **opts)
+            temp.replace(dest)
+        finally:
+            temp.unlink(missing_ok=True)
+        print(f"Saved {dest}", flush=True)
+
+def tile_results(tiles, pool, workers):
+    if pool is None:
+        yield from map(process, tiles)
+        return
+    # Bound queued histograms even when the first tile is exceptionally slow.
+    remaining = iter(tiles)
+    pending = deque(pool.submit(process, next(remaining)) for _ in range(min(len(tiles), 2 * workers)))
+    while pending:
+        yield pending.popleft().result()
+        tile = next(remaining, None)
+        if tile is not None:
+            pending.append(pool.submit(process, tile))
+
+
+def main():
+    a = arguments()
+    hs, hcrs = inventory(a.hansen, "Hansen", a.hansen_band, a.strict_hansen_band)
+    ms, mcrs = inventory(a.model, "Model")
+    setup(a, ms, hcrs, mcrs)
+    if hcrs == mcrs:
+        hs = [t for t in hs if lookup(BOXES, t.left, t.bottom, t.right, t.top).size]
+        if not hs:
+            raise ValueError("No matching tile footprints.")
+    print(f"Hansen tiles to scan: {len(hs):,}. Reference: Hansen pixel centers.", flush=True)
+    if a.check_only:
+        return
+    total, start = Summary(), monotonic()
+    workers = min(len(hs), a.workers)
+    pool = None
+    if workers > 1:
+        pool = ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"),
+                                   initializer=setup, initargs=(a, ms, hcrs, mcrs))
+    try:
+        results = tile_results(hs, pool, workers)
+        for j, part in enumerate(results, 1):
+            total.merge(part)
+            if j == 1 or j % 10 == 0 or j == len(hs):
+                print(f"[{j}/{len(hs)}] pairs={total.n:,} elapsed={(monotonic()-start)/60:.1f} min",
+                      flush=True)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+    r, bias = total.metrics()
+    x, y = np.divmod(np.flatnonzero(total.counts), STRIDE)
+    print(f"Paired age bins: Hansen {x.min()}..{x.max()}, model {y.min()}..{y.max()} yr")
+    print(f"Pearson r = {r:.8f}   Bias (predicted - Hansen) = {bias:.8f} yr", flush=True)
+    draw(total, a.output)
+
+
+if __name__ == "__main__":
+    main()
+
