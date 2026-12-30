@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Plot the completed global 155-model forest age results.
+
+Read saved results from all_xgb; no models are fitted or loaded.
+Each regional figure combines importance, random CV and K-means CV.
+Keep the original figures/density and figures/importance output paths.
+
+  python -u 03_XGB_visualization.py --check-only
+  python -u 03_XGB_visualization.py
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+from matplotlib import colors, ticker
+import numpy as np
+import pandas as pd
+
+MODELS = Path('/data/global_carbon_sink/tianbao_age_mapping2020/Ecoregions/XGB/all_xgb')
+REGION_IDS = tuple(f'REG_{i:03d}' for i in range(1, 156))
+METHODS = ('random', 'kmeans')
+LABELS = {'random': 'Random CV', 'kmeans': 'Spatial K-means CV'}
+EVALUATION_VERSION = 'full-training-pool-v1'
+INK, RULE, TEAL = '#000000', '#E4E8EB', '#248C88'
+plt.rcParams.update({
+    'font.family': 'DejaVu Sans', 'font.size': 10, 'pdf.fonttype': 42,
+    'ps.fonttype': 42, 'axes.spines.top': False, 'axes.spines.right': False,
+    'axes.linewidth': .65, 'axes.edgecolor': '#61666B', 'axes.labelcolor': INK,
+    'text.color': INK, 'xtick.color': INK, 'ytick.color': INK,
+    'xtick.labelsize': 8.8, 'ytick.labelsize': 8.8, 'axes.axisbelow': True,
+    'xtick.major.size': 3, 'ytick.major.size': 3, 'savefig.facecolor': 'white',
+})
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding='utf-8-sig'))
+
+
+def read_csv(path, **kwargs):
+    return pd.read_csv(path, encoding='utf-8-sig', float_precision='round_trip', **kwargs)
+
+
+def scores(observed, predicted):
+    a, b = np.asarray(observed, float), np.asarray(predicted, float)
+    require(len(a) and a.shape == b.shape and np.isfinite(a).all() and np.isfinite(b).all(),
+            'Invalid observed or predicted ages')
+    e = b - a
+    sst = np.sum((a - a.mean()) ** 2)
+    corr = np.corrcoef(a, b)[0, 1] if len(a) > 1 and a.std() > 0 and b.std() > 0 else np.nan
+    return dict(N=len(a), R2=1 - np.sum(e**2) / sst if sst > 0 else np.nan,
+                RMSE=np.sqrt(np.mean(e**2)), MAE=np.mean(np.abs(e)), Bias=np.mean(e), r=corr)
+
+
+def read_pair(evaluation, settings, folds, region=None):
+    """Regional files contain whole training pools; global files contain unique routed rows."""
+    columns = ['SOURCE_ROW', 'REGION_ID', 'MODEL_BIOME', 'observed_AGE', 'predicted_AGE', 'fold']
+    if region is not None:
+        columns.insert(0, 'MODEL_REGION_ID')
+    keys = [c for c in columns if c not in ('predicted_AGE', 'fold')]
+    frames, reference = {}, None
+    for method in METHODS:
+        path = (evaluation / 'regions' / region / f'{method}.csv' if region is not None
+                else evaluation / f'{method}_OOF_predictions.csv')
+        frame = read_csv(path, usecols=columns).sort_values('SOURCE_ROW').reset_index(drop=True)
+        require(len(frame) and not frame[columns].isna().any().any()
+                and frame.SOURCE_ROW.is_unique and frame.SOURCE_ROW.gt(0).all()
+                and frame.SOURCE_ROW.mod(1).eq(0).all()
+                and np.isfinite(frame[['observed_AGE', 'predicted_AGE']]).all().all()
+                and frame.fold.isin(range(1, folds + 1)).all(), f'Invalid OOF records: {path}')
+        if region is not None:
+            row = settings.loc[settings.REGION_ID.eq(region)].iloc[0]
+            require(frame.MODEL_REGION_ID.eq(region).all() and len(frame) == row.training_samples
+                    and frame.MODEL_BIOME.eq(row.MODEL_BIOME).all()
+                    and frame.REGION_ID.eq(region).sum() == row.N_ASSIGNED
+                    and frame.fold.nunique() == folds, f'Incomplete training pool: {path}')
+        else:
+            expected = dict(zip(settings.REGION_ID, settings.N_ASSIGNED))
+            require(frame.REGION_ID.value_counts().to_dict() == expected,
+                    f'Assigned sample counts differ: {path}')
+        require(reference is None or reference.equals(frame[keys]),
+                f'Random and K-means samples or observations differ: {region or "global"}')
+        reference = frame[keys]
+        frames[method] = frame
+    return frames
+
+
+def check_metrics(frames, metrics, scope, group):
+    for method, frame in frames.items():
+        rows = metrics.loc[metrics.scope.eq(scope) & metrics.group.eq(group)
+                           & metrics.method.eq(method)]
+        require(len(rows) == 1, f'Missing or duplicate metric row: {group}/{method}')
+        calculated, stored = scores(frame.observed_AGE, frame.predicted_AGE), rows.iloc[0]
+        require(calculated['N'] == stored.N, f'Metric sample count differs: {group}/{method}')
+        for key in ('R2', 'RMSE', 'MAE', 'Bias', 'r'):
+            require(np.isclose(calculated[key], stored[key], rtol=1e-10, atol=1e-10, equal_nan=True),
+                    f'{group}/{method}: {key} differs from cv_metrics.csv')
+
+
+def model_inventory(config, metadata, settings):
+    """Require the complete global inventory without changing BIOME pool counts."""
+    expected = set(REGION_IDS)
+    regions = settings.REGION_ID.tolist()
+    reported = metadata.get('regions')
+    requested = config['arguments'].get('regions')
+    require(config.get('selected_regions') is None,
+            'Expected the global 155-model run. Check --models and run_config.json.')
+    require(not requested or (len(requested) == 155 and set(requested) == expected),
+            'The saved configuration must include all 155 global models.')
+    require(len(regions) == 155 and len(set(regions)) == 155 and set(regions) == expected,
+            'Expected exactly REG_001 through REG_155 in final_model_settings.csv.')
+    require(isinstance(reported, list) and len(reported) == 155
+            and len(set(reported)) == 155 and set(reported) == expected,
+            'Expected the same 155 global models in report_metadata.json.')
+    require(settings.training_samples.ge(settings.N_ASSIGNED).all()
+            and settings.N_ASSIGNED.gt(0).all(),
+            'Invalid training-pool or assigned sample counts.')
+    return regions
+
+
+def require_files(root, paths):
+    missing = [str(path.relative_to(root)) for path in paths if not path.is_file()]
+    if missing:
+        details = '\n'.join('  - ' + name for name in missing)
+        raise FileNotFoundError(
+            f'Missing saved results in {root}:\n{details}\n'
+            'Use the completed global training and cross-validation output directory. '
+            'Model files alone do not contain out-of-fold predictions.')
+
+
+def save_figure(fig, stem, dpi):
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fig.savefig(stem.with_suffix('.png'), dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
+def number(value, fmt='.2f'):
+    return format(value, fmt) if np.isfinite(value) else 'NA'
+
+
+def bin_counts(x, y, width):
+    xy = np.floor(np.column_stack((x, y)) / width).astype(np.int64)
+    _, indices, counts = np.unique(xy, axis=0, return_inverse=True, return_counts=True)
+    return counts[np.ravel(indices)]
+
+
+def selected_importance(table):
+    selected = table.selected.astype(str).str.lower().isin(['true', '1', '1.0', 't'])
+    part = table.loc[selected].sort_values('total_gain', ascending=False, kind='stable')
+    require(len(part) > 0, 'No selected predictors in importance table')
+    return part
+
+
+def draw_importance(ax, part):
+    """Show every predictor retained in the final model."""
+    pct = part.relative_gain_pct.to_numpy(float)
+    if not np.isfinite(pct).all() or pct.max() <= 0:
+        ax.axis('off')
+        ax.text(.5, .5, 'No positive split gain', ha='center', va='center', transform=ax.transAxes)
+        return
+    highest = pct.max()
+    positions = np.arange(len(part))
+    ax.barh(positions, pct, height=.65, color=TEAL, zorder=2)
+    ax.set(yticks=positions, yticklabels=part.feature, xlim=(0, highest * 1.28),
+           ylim=(len(part) - .4, -.6), xlabel='Relative importance (%)')
+    for i, value in enumerate(pct):
+        ax.text(value + highest * .022, i, f'{value:.2f}', fontsize=8.2, va='center')
+    ax.xaxis.set_major_locator(ticker.MaxNLocator(4, min_n_ticks=3))
+    ax.tick_params(axis='y', length=0, labelsize=8.8, pad=5)
+    ax.spines['left'].set_visible(False)
+    ax.grid(axis='x', color=RULE, lw=.5)
+    ax.minorticks_off()
+
+
+def panel_title(ax, letter, title):
+    ax.text(0, 1.035, letter, transform=ax.transAxes, weight='bold', fontsize=12, va='bottom')
+    ax.text(.075, 1.035, title, transform=ax.transAxes, fontsize=10.5, va='bottom')
+
+
+def comparison_figure(frames, title, stem, args, importance=None):
+    """Draw all OOF rows, adding final-model importance for regional figures."""
+    x = frames['random'].observed_AGE.to_numpy(float)
+    ys = [frames[m].predicted_AGE.to_numpy(float) for m in METHODS]
+    lower = min(0., x.min(), *(y.min() for y in ys))
+    upper = max(x.max(), *(y.max() for y in ys))
+    span = max(10., upper - lower)
+    ticks = ticker.MaxNLocator(nbins=6, steps=[1, 2, 2.5, 5, 10]).tick_values(lower, upper)
+    lo, hi = lower - .015 * span, upper + .035 * span
+    ticks = ticks[(ticks >= lo) & (ticks <= hi)]
+    counts = [bin_counts(x, y, args.bin_years) for y in ys]
+    peak = int(max(c.max() for c in counts))
+    cmap = colors.ListedColormap(plt.get_cmap('viridis')(np.linspace(.12, .96, 256)))
+    norm = colors.LogNorm(vmin=1, vmax=max(2, peak))
+
+    part = selected_importance(importance) if importance is not None else None
+    side, base = max(3.35, .15 * len(part)) if part is not None else 3.35, .58
+    first = 4.40 if part is not None else .75
+    lefts = (first, first + side + .42)
+    colorbar_left = lefts[1] + side + .20
+    w, h = colorbar_left + .99, side + 1.35
+    fig = plt.figure(figsize=(w, h))
+    fig.text(.75/w, (h-.24)/h, str(title), fontsize=11, va='center')
+    if part is not None:
+        ax = fig.add_axes([.75/w, base/h, 2.75/w, side/h])
+        draw_importance(ax, part)
+        panel_title(ax, 'a', 'Variable importance')
+    for i, method in enumerate(METHODS):
+        left = lefts[i]
+        ax = fig.add_axes([left/w, base/h, side/w, side/h])
+        y, stat = ys[i], scores(x, ys[i])
+        panel_title(ax, chr(97 + i + int(part is not None)), LABELS[method])
+        ax.set(xlim=(lo, hi), ylim=(lo, hi), aspect='equal',
+               xlabel='Observed forest age', xticks=ticks, yticks=ticks)
+        if i == 0:
+            ax.set_ylabel('Predicted forest age')
+        else:
+            ax.tick_params(labelleft=False)
+        ax.grid(color=RULE, lw=.5, alpha=.85)
+        size = float(np.clip(230 / np.sqrt(len(x)), 1.65, 12))
+        z = counts[i]
+        order = np.argsort(z, kind='stable')
+        ax.scatter(x[order], y[order], s=size, c=z[order], cmap=cmap, norm=norm,
+                   linewidths=0, rasterized=True, zorder=2)
+        ax.plot([lo, hi], [lo, hi], color=INK, ls=(0, (4, 3)), lw=.9, zorder=3, label='1:1 line')
+        summary = '\n'.join(f'{label} = {number(stat[key])}' for label, key in
+                            [('R\u00b2', 'R2'), ('RMSE', 'RMSE'), ('MAE', 'MAE'), ('Bias', 'Bias')])
+        ax.text(.035, .97, summary, transform=ax.transAxes, ha='left', va='top',
+                fontsize=9, linespacing=1.35,
+                bbox=dict(facecolor='white', edgecolor='none', alpha=.85, pad=3))
+        ax.minorticks_off()
+    ax.legend(loc='lower right', frameon=False, fontsize=8.5, handlelength=2.2)
+    cax = fig.add_axes([colorbar_left/w, base/h, .11/w, side/h])
+    if peak == 1:
+        cax.set_facecolor(cmap(0.))
+        cax.set(xticks=[], yticks=[.5], yticklabels=['1'])
+        cax.yaxis.tick_right()
+        cax.tick_params(length=2, pad=2, labelsize=8)
+        for spine in cax.spines.values():
+            spine.set_visible(False)
+    else:
+        values = np.unique(np.rint(np.geomspace(1, peak, min(5, peak))).astype(int))
+        bar = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax)
+        bar.set_ticks(values, labels=[f'{v:,}' for v in values])
+        bar.ax.minorticks_off()
+        bar.outline.set_visible(False)
+        bar.ax.tick_params(length=2, pad=2, labelsize=8)
+    cax.set_ylabel('Plots per bin', fontsize=8.5, labelpad=6)
+    cax.yaxis.set_label_position('right')
+    cax.text(.5, 1.035, f'{args.bin_years:g}\u00d7{args.bin_years:g}', transform=cax.transAxes,
+             ha='center', va='bottom', fontsize=8)
+    save_figure(fig, stem, args.dpi)
+
+
+def importance_chart(table, stem, dpi):
+    part = selected_importance(table)
+    h = max(2.6, .235 * len(part) + 1.13)
+    fig = plt.figure(figsize=(4.20, h))
+    ax = fig.add_axes([.71/4.2, .47/h, 3.24/4.2, (h-.99)/h])
+    fig.text(.71/4.2, 1-.27/h, f'{part.REGION_ID.iloc[0]}   |   Final model', fontsize=10)
+    draw_importance(ax, part)
+    save_figure(fig, stem, dpi)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--models', type=Path, default=MODELS,
+                        help='Directory containing the completed global 155-model results')
+    parser.add_argument('--figures', choices=['all', 'summary'], default='all')
+    parser.add_argument('--dpi', type=int, default=450)
+    parser.add_argument('--bin-years', type=float, default=5.)
+    parser.add_argument('--check-only', action='store_true',
+                        help='Validate the required inputs without writing figures')
+    args = parser.parse_args()
+    require(72 <= args.dpi <= 1200 and np.isfinite(args.bin_years) and args.bin_years > 0,
+            'Require 72..1200 dpi and positive bin-years')
+    root = args.models.expanduser().resolve()
+    if root.name == 'evaluation':
+        root = root.parent
+    evaluation, figures = root / 'evaluation', root / 'figures'
+    print(f'Reading global results: {root}', flush=True)
+    print(f'Figure directory: {figures}', flush=True)
+    required = [root / 'run_config.json', *(evaluation / name for name in (
+        'report_metadata.json', 'final_model_settings.csv', 'final_model_importance.csv',
+        'cv_metrics.csv', 'random_OOF_predictions.csv', 'kmeans_OOF_predictions.csv'))]
+    require_files(root, required)
+    config = read_json(root / 'run_config.json')
+    metadata = read_json(evaluation / 'report_metadata.json')
+    signature = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    require(metadata.get('complete') is True
+            and metadata.get('evaluation_version') == EVALUATION_VERSION
+            and metadata.get('signature') == signature,
+            'Incomplete or incompatible global evaluation. Check the training output.')
+    folds = int(metadata['folds'])
+    require(folds == 10 and config['arguments']['folds'] == folds, 'Expected 10-fold evaluation')
+    settings = read_csv(evaluation / 'final_model_settings.csv')
+    importance = read_csv(evaluation / 'final_model_importance.csv')
+    metrics = read_csv(evaluation / 'cv_metrics.csv', dtype={'group': str})
+    regions = model_inventory(config, metadata, settings)
+    require(not importance.duplicated(['REGION_ID', 'feature']).any()
+            and set(importance.REGION_ID) == set(regions), 'Invalid model importance table')
+    if args.figures == 'all':
+        require_files(root, [evaluation / 'regions' / rid / f'{method}.csv'
+                             for rid in sorted(regions) for method in METHODS])
+    frames = read_pair(evaluation, settings, folds)
+    check_metrics(frames, metrics, 'overall', 'GLOBAL')
+    if not args.check_only:
+        comparison_figure(frames, 'All regions', figures / 'density' / 'GLOBAL', args)
+    del frames
+    if args.figures == 'all':
+        for i, rid in enumerate(sorted(regions), 1):
+            frames = read_pair(evaluation, settings, folds, rid)
+            check_metrics(frames, metrics, 'REGION_ID', rid)
+            print(f'[{i}/{len(regions)}] {rid} | all training samples: '
+                  f'{len(frames["random"]):,}', flush=True)
+            part = importance.loc[importance.REGION_ID.eq(rid)]
+            selected_importance(part)
+            if not args.check_only:
+                comparison_figure(frames, rid, figures / 'density' / rid, args, importance=part)
+                importance_chart(part, figures / 'importance' / rid, args.dpi)
+            del frames
+    if args.check_only:
+        print('Global input checks passed. No figures were written.', flush=True)
+    else:
+        print(f'Figures saved: {figures}', flush=True)
+
+
+if __name__ == '__main__':
+    main()
